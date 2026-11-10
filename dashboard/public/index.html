@@ -11,7 +11,53 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-container">
+  <!-- ==================== View Login ==================== -->
+  <div id="login-view" class="login-wrapper">
+    <div class="login-box">
+      <div class="login-header">
+        <div class="brand-icon glow"><i class="fa-solid fa-heart-pulse"></i></div>
+        <h2>HealthGuard IoT</h2>
+        <p>Sistem Pemantauan Vital Pasien & Telemetri Medis</p>
+      </div>
+
+      <div id="login-alert" class="alert-box alert-error" style="display: none;"></div>
+
+      <form id="login-form" class="login-form">
+        <div class="form-group">
+          <label for="login-username"><i class="fa-solid fa-user"></i> Username</label>
+          <div class="input-icon-group">
+            <i class="fa-solid fa-circle-user field-icon"></i>
+            <input type="text" id="login-username" placeholder="Masukkan username" required autocomplete="username">
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="login-password"><i class="fa-solid fa-lock"></i> Kata Sandi</label>
+          <div class="input-icon-group">
+            <i class="fa-solid fa-key field-icon"></i>
+            <input type="password" id="login-password" placeholder="Masukkan kata sandi" required autocomplete="current-password">
+            <button type="button" class="btn-eye" id="btn-toggle-pw" title="Lihat/Sembunyikan kata sandi">
+              <i class="fa-solid fa-eye" id="eye-icon"></i>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" id="btn-login-submit">
+          <i class="fa-solid fa-right-to-bracket"></i> Masuk ke Dashboard
+        </button>
+      </form>
+
+      <div class="login-footer">
+        <div class="cred-hint">
+          <i class="fa-solid fa-shield-halved"></i>
+          <span>Akun Bawaan: <strong>admin</strong> &bull; Sandi: <strong>admin123</strong></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== View Dashboard ==================== -->
+  <div class="app-container" id="dashboard-view" style="display: none;">
     <!-- Header Utama -->
     <header class="app-header">
       <div class="brand">
@@ -45,6 +91,27 @@
             </label>
           </label>
         </div>
+
+        <!-- Profil Pengguna & Kontrol Sesi -->
+        <div class="user-profile-menu">
+          <div class="user-pill" id="user-profile-pill">
+            <i class="fa-solid fa-circle-user user-icon"></i>
+            <div class="user-text">
+              <span class="user-fullname" id="nav-user-name">User</span>
+              <span class="role-badge" id="nav-user-role">OPERATOR</span>
+            </div>
+          </div>
+
+          <!-- Tombol Kelola User (Khusus Admin) -->
+          <button class="btn btn-admin" id="btn-open-user-modal" style="display: none;" title="Kelola Pengguna">
+            <i class="fa-solid fa-users-gear"></i> Kelola User
+          </button>
+
+          <!-- Tombol Logout -->
+          <button class="btn btn-logout" id="btn-logout" title="Keluar dari sesi">
+            <i class="fa-solid fa-arrow-right-from-bracket"></i> Keluar
+          </button>
+        </div>
       </div>
     </header>
 
@@ -65,16 +132,25 @@
           </div>
 
           <div class="form-group">
+            <label for="session-duration-select"><i class="fa-solid fa-stopwatch"></i> Durasi Pengambilan Data:</label>
+            <select id="session-duration-select">
+              <option value="15">15 Detik (Uji Cepat)</option>
+              <option value="30" selected>30 Detik (Standar Rekomendasi)</option>
+              <option value="60">60 Detik (Observasi Mendalam)</option>
+            </select>
+          </div>
+
+          <div class="form-group">
             <label for="device-id-input"><i class="fa-solid fa-tower-broadcast"></i> Target Device ID:</label>
             <input type="text" id="device-id-input" value="device01" placeholder="device01">
           </div>
 
           <div class="session-actions">
-            <button id="btn-start-session" class="btn btn-primary">
-              <i class="fa-solid fa-play"></i> Mulai Sesi (Otorisasi)
+            <button id="btn-start-session" class="btn btn-primary btn-cta">
+              <i class="fa-solid fa-play"></i> Mulai Pengambilan Data (30s)
             </button>
             <button id="btn-stop-session" class="btn btn-danger" disabled>
-              <i class="fa-solid fa-stop"></i> Hentikan Sesi
+              <i class="fa-solid fa-stop"></i> Hentikan Lebih Awal
             </button>
           </div>
         </div>
@@ -90,12 +166,23 @@
             <span class="info-value" id="current-patient-name">-</span>
           </div>
           <div class="info-item">
-            <span class="info-label">Durasi Sesi:</span>
-            <span class="info-value" id="session-timer">00:00</span>
+            <span class="info-label">Sisa Waktu:</span>
+            <span class="info-value highlight countdown-text" id="session-countdown">Standby</span>
           </div>
           <div class="info-item status-detail-item">
-            <span class="info-label">Pesan Status ESP32:</span>
-            <span class="info-value highlight" id="esp32-detail-msg">Menunggu otorisasi sesi...</span>
+            <span class="info-label">Status ESP32:</span>
+            <span class="info-value highlight" id="esp32-detail-msg">Menunggu perintah mulai dari dashboard...</span>
+          </div>
+        </div>
+
+        <!-- Progress Bar Pengambilan Data 30 Detik -->
+        <div class="session-progress-container" id="session-progress-wrapper" style="display: none;">
+          <div class="session-progress-header">
+            <span><i class="fa-solid fa-satellite-dish fa-fade"></i> ESP32 sedang mengumpulkan sampel telemetri MAX30102...</span>
+            <span id="session-progress-percent">0%</span>
+          </div>
+          <div class="session-progress-track">
+            <div class="session-progress-fill" id="session-progress-fill" style="width: 0%;"></div>
           </div>
         </div>
       </div>
@@ -201,17 +288,49 @@
       </div>
     </section>
 
-    <!-- Tabel Riwayat Pengukuran (SQLite Integration) -->
+    <!-- Tabel Riwayat Sesi & Pengukuran -->
     <section class="history-section">
       <div class="card history-card">
         <div class="card-header">
-          <h2><i class="fa-solid fa-database"></i> Riwayat Pengukuran Database (Tabel <code>measurements</code>)</h2>
+          <div class="history-tab-group">
+            <button class="tab-btn active" id="tab-btn-sessions">
+              <i class="fa-solid fa-square-poll-vertical"></i> Riwayat Rata-Rata Sesi
+            </button>
+            <button class="tab-btn" id="tab-btn-raw">
+              <i class="fa-solid fa-wave-square"></i> Telemetri Mentah Real-Time
+            </button>
+          </div>
           <div class="table-actions">
             <button class="btn btn-outline" id="btn-refresh-history"><i class="fa-solid fa-arrows-rotate"></i> Muat Ulang</button>
             <button class="btn btn-outline" id="btn-export-csv"><i class="fa-solid fa-file-csv"></i> Unduh CSV</button>
           </div>
         </div>
-        <div class="card-body table-responsive">
+
+        <!-- Tabel 1: Riwayat Rata-Rata Sesi -->
+        <div class="card-body table-responsive" id="view-sessions-table">
+          <table class="data-table" id="sessions-table">
+            <thead>
+              <tr>
+                <th>Waktu Selesai</th>
+                <th>ID Sesi</th>
+                <th>Pasien</th>
+                <th>Durasi</th>
+                <th>Rata-Rata BPM</th>
+                <th>Rata-Rata SpO2</th>
+                <th>Sampel</th>
+                <th>Hasil / Evaluasi</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-history-tbody">
+              <tr>
+                <td colspan="8" class="text-center text-muted">Belum ada riwayat sesi pengukuran yang tersimpan...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Tabel 2: Telemetri Mentah Real-Time (Measurements) -->
+        <div class="card-body table-responsive" id="view-raw-table" style="display: none;">
           <table class="data-table" id="history-table">
             <thead>
               <tr>
@@ -236,8 +355,187 @@
 
     <!-- Footer -->
     <footer class="app-footer">
-      <p>HealthGuard IoT Dashboard &bull; ESP32 Firmware: <code>health_monitor.ino</code> &bull; MQTT: <code>health/device01/#</code> &bull; Database: SQLite3</p>
+      <p>HealthGuard IoT Dashboard &bull; ESP32 Firmware: <code>health_monitor.ino</code> &bull; MQTT: <code>health/device01/#</code> &bull; Database: MariaDB / MySQL</p>
     </footer>
+  </div>
+
+  <!-- ==================== Modal Rangkuman Hasil Rata-Rata Sesi ==================== -->
+  <div class="modal-overlay" id="summary-modal" style="display: none;">
+    <div class="modal-box modal-summary-box">
+      <div class="modal-header">
+        <div class="modal-title">
+          <div class="modal-icon-badge success-badge"><i class="fa-solid fa-clipboard-check"></i></div>
+          <div>
+            <h3>Rangkuman Pengambilan Data Selesai</h3>
+            <p id="summary-meta-text">Pemeriksaan tanda vital pasien selesai</p>
+          </div>
+        </div>
+        <button class="modal-btn-close" id="btn-close-summary-modal" title="Tutup">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Evaluasi Klinis -->
+        <div class="summary-diagnosis-card" id="summary-diagnosis-card">
+          <div class="diagnosis-icon"><i class="fa-solid fa-heart-pulse"></i></div>
+          <div class="diagnosis-info">
+            <span class="diagnosis-label">Hasil Evaluasi Otomatis:</span>
+            <h4 id="summary-diagnosis-title">Normal (Tanda Vital Stabil & Optimal)</h4>
+            <p id="summary-diagnosis-desc">Data denyut nadi dan saturasi oksigen berada dalam batas fisiologis normal.</p>
+          </div>
+        </div>
+
+        <!-- Metric Cards Rata-rata -->
+        <div class="summary-metrics-grid">
+          <!-- Card Rata-rata Heart Rate -->
+          <div class="summary-card avg-hr-card">
+            <div class="summary-card-header">
+              <i class="fa-solid fa-heart"></i>
+              <span>Rata-Rata Denyut Nadi</span>
+            </div>
+            <div class="summary-card-val">
+              <strong id="summary-avg-hr">--</strong>
+              <span class="unit">BPM</span>
+            </div>
+            <div class="summary-card-footer">
+              <span>Rentang: <strong id="summary-hr-range">-- BPM</strong></span>
+            </div>
+          </div>
+
+          <!-- Card Rata-rata SpO2 -->
+          <div class="summary-card avg-spo2-card">
+            <div class="summary-card-header">
+              <i class="fa-solid fa-lungs"></i>
+              <span>Rata-Rata Saturasi Oksigen</span>
+            </div>
+            <div class="summary-card-val">
+              <strong id="summary-avg-spo2">--</strong>
+              <span class="unit">%</span>
+            </div>
+            <div class="summary-card-footer">
+              <span>Status: <strong id="summary-spo2-status">Optimal (&ge;95%)</strong></span>
+            </div>
+          </div>
+
+          <!-- Card Statistik Sesi -->
+          <div class="summary-card stat-detail-card">
+            <div class="summary-card-header">
+              <i class="fa-solid fa-chart-pie"></i>
+              <span>Informasi Sesi</span>
+            </div>
+            <div class="stat-rows">
+              <div class="stat-row">
+                <span>Durasi Pengukuran:</span>
+                <strong id="summary-duration">30 Detik</strong>
+              </div>
+              <div class="stat-row">
+                <span>Total Sampel Dihitung:</span>
+                <strong id="summary-samples">-- paket</strong>
+              </div>
+              <div class="stat-row">
+                <span>Status Perangkat:</span>
+                <span class="badge active" style="font-size:0.7rem;">Standby (Selesai)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tombol Aksi -->
+        <div class="summary-actions">
+          <button class="btn btn-primary" id="btn-done-summary">
+            <i class="fa-solid fa-check"></i> Selesai & Tutup Ringkasan
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal Manajemen Pengguna (Khusus Admin) ==================== -->
+  <div class="modal-overlay" id="admin-user-modal" style="display: none;">
+    <div class="modal-box">
+      <div class="modal-header">
+        <div class="modal-title">
+          <div class="modal-icon-badge"><i class="fa-solid fa-users-gear"></i></div>
+          <div>
+            <h3>Manajemen Pengguna (Database MySQL / MariaDB)</h3>
+            <p>Kelola akses dan buat akun pengguna baru untuk operator atau administrator</p>
+          </div>
+        </div>
+        <button class="modal-btn-close" id="btn-close-user-modal" title="Tutup">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Form Buat Pengguna Baru -->
+        <div class="modal-section admin-form-section">
+          <div class="modal-section-header">
+            <h4><i class="fa-solid fa-user-plus"></i> Tambah Pengguna Baru</h4>
+          </div>
+
+          <div id="admin-user-alert" class="alert-box" style="display: none;"></div>
+
+          <form id="form-create-user" class="create-user-grid">
+            <div class="form-group">
+              <label for="new-username"><i class="fa-solid fa-at"></i> Username</label>
+              <input type="text" id="new-username" placeholder="misal: operator01" required autocomplete="off">
+              <small class="field-hint">3-30 karakter (huruf, angka, _)</small>
+            </div>
+
+            <div class="form-group">
+              <label for="new-fullname"><i class="fa-solid fa-id-card"></i> Nama Lengkap</label>
+              <input type="text" id="new-fullname" placeholder="misal: dr. Budi Santoso" required autocomplete="off">
+            </div>
+
+            <div class="form-group">
+              <label for="new-password"><i class="fa-solid fa-lock"></i> Kata Sandi</label>
+              <input type="password" id="new-password" placeholder="Minimal 6 karakter" required autocomplete="new-password">
+            </div>
+
+            <div class="form-group">
+              <label for="new-role"><i class="fa-solid fa-user-shield"></i> Peran Akun</label>
+              <select id="new-role">
+                <option value="operator">Operator (Pemantau & Kontrol Sesi)</option>
+                <option value="admin">Administrator (Akses Penuh & Buat User)</option>
+              </select>
+            </div>
+
+            <div class="form-group-full">
+              <button type="submit" class="btn btn-primary" id="btn-save-user">
+                <i class="fa-solid fa-user-check"></i> Simpan Pengguna ke Database
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Tabel Daftar Pengguna -->
+        <div class="modal-section admin-table-section">
+          <div class="modal-section-header between">
+            <h4><i class="fa-solid fa-address-book"></i> Daftar Pengguna di Database</h4>
+            <button class="btn btn-sm btn-outline" id="btn-reload-users">
+              <i class="fa-solid fa-arrows-rotate"></i> Muat Ulang
+            </button>
+          </div>
+
+          <div class="table-responsive">
+            <table class="data-table" id="users-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Username</th>
+                  <th>Nama Lengkap</th>
+                  <th>Peran</th>
+                  <th>Dibuat Pada</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody">
+                <tr>
+                  <td colspan="6" class="text-center text-muted">Memuat daftar pengguna...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>

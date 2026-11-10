@@ -10,11 +10,18 @@ CREATE TABLE IF NOT EXISTS patients (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 2. Tabel Sesi Otorisasi Perangkat & Pasien
+-- 2. Tabel Sesi Otorisasi Perangkat & Pasien (dengan Ringkasan Rata-rata)
 CREATE TABLE IF NOT EXISTS sessions (
   session_id VARCHAR(64) PRIMARY KEY,
   patient_id VARCHAR(64) NOT NULL,
   device_id VARCHAR(64) NOT NULL,
+  duration_seconds INT NOT NULL DEFAULT 30,
+  avg_heart_rate INT NULL,
+  avg_spo2 INT NULL,
+  min_heart_rate INT NULL,
+  max_heart_rate INT NULL,
+  total_samples INT NOT NULL DEFAULT 0,
+  diagnosis VARCHAR(128) NULL,
   status ENUM('authorized','completed','cancelled','expired') NOT NULL,
   started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   ended_at TIMESTAMP NULL,
@@ -34,6 +41,16 @@ CREATE TABLE IF NOT EXISTS measurements (
   spo2_valid TINYINT(1) NOT NULL DEFAULT 0,
   measured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 4. Tabel Pengguna (Admin & Operator)
+CREATE TABLE IF NOT EXISTS users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  username VARCHAR(64) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  full_name VARCHAR(128) NOT NULL,
+  role ENUM('admin', 'operator') NOT NULL DEFAULT 'operator',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Inisialisasi Data Pasien Demo

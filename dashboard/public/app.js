@@ -1,10 +1,13 @@
 /**
  * HealthGuard IoT - Frontend Dashboard Controller
- * Mengelola koneksi real-time (WebSocket / SSE), Chart.js, kontrol sesi, dan telemetri MAX30102.
+ * Mengelola Autentikasi Pengguna, Manajemen Akun Admin, Koneksi Real-Time (WebSocket/SSE),
+ * Kontrol Sesi, Grafik Chart.js, dan Telemetri MAX30102.
  */
 
 // State Aplikasi
 const state = {
+  authToken: localStorage.getItem('healthguard_token') || null,
+  currentUser: JSON.parse(localStorage.getItem('healthguard_user') || 'null'),
   activeSession: null,
   selectedPatient: 'patient001',
   deviceId: 'device01',
@@ -20,6 +23,38 @@ const state = {
 
 // Elemen DOM
 const el = {
+  // Views
+  loginView: document.getElementById('login-view'),
+  dashboardView: document.getElementById('dashboard-view'),
+
+  // Login Form
+  loginForm: document.getElementById('login-form'),
+  loginUsername: document.getElementById('login-username'),
+  loginPassword: document.getElementById('login-password'),
+  loginAlert: document.getElementById('login-alert'),
+  btnTogglePw: document.getElementById('btn-toggle-pw'),
+  eyeIcon: document.getElementById('eye-icon'),
+  btnLoginSubmit: document.getElementById('btn-login-submit'),
+
+  // User Profile di Nav Header
+  navUserName: document.getElementById('nav-user-name'),
+  navUserRole: document.getElementById('nav-user-role'),
+  btnOpenUserModal: document.getElementById('btn-open-user-modal'),
+  btnLogout: document.getElementById('btn-logout'),
+
+  // Modal Admin User
+  adminUserModal: document.getElementById('admin-user-modal'),
+  btnCloseUserModal: document.getElementById('btn-close-user-modal'),
+  formCreateUser: document.getElementById('form-create-user'),
+  newUsername: document.getElementById('new-username'),
+  newFullName: document.getElementById('new-fullname'),
+  newPassword: document.getElementById('new-password'),
+  newRole: document.getElementById('new-role'),
+  adminUserAlert: document.getElementById('admin-user-alert'),
+  btnReloadUsers: document.getElementById('btn-reload-users'),
+  usersTbody: document.getElementById('users-tbody'),
+
+  // MQTT & Hardware Status
   mqttPill: document.getElementById('mqtt-status-pill'),
   mqttDot: document.getElementById('mqtt-dot'),
   mqttText: document.getElementById('mqtt-text'),
@@ -30,6 +65,7 @@ const el = {
 
   simToggle: document.getElementById('simulator-toggle'),
   patientSelect: document.getElementById('patient-select'),
+  durationSelect: document.getElementById('session-duration-select'),
   deviceIdInput: document.getElementById('device-id-input'),
 
   btnStart: document.getElementById('btn-start-session'),
@@ -38,8 +74,34 @@ const el = {
 
   currentSessionId: document.getElementById('current-session-id'),
   currentPatientName: document.getElementById('current-patient-name'),
-  sessionTimer: document.getElementById('session-timer'),
+  sessionCountdown: document.getElementById('session-countdown'),
   esp32DetailMsg: document.getElementById('esp32-detail-msg'),
+
+  sessionProgressWrapper: document.getElementById('session-progress-wrapper'),
+  sessionProgressFill: document.getElementById('session-progress-fill'),
+  sessionProgressPercent: document.getElementById('session-progress-percent'),
+
+  // Modal Ringkasan Rata-Rata
+  summaryModal: document.getElementById('summary-modal'),
+  btnCloseSummaryModal: document.getElementById('btn-close-summary-modal'),
+  btnDoneSummary: document.getElementById('btn-done-summary'),
+  summaryMetaText: document.getElementById('summary-meta-text'),
+  summaryDiagnosisCard: document.getElementById('summary-diagnosis-card'),
+  summaryDiagnosisTitle: document.getElementById('summary-diagnosis-title'),
+  summaryDiagnosisDesc: document.getElementById('summary-diagnosis-desc'),
+  summaryAvgHr: document.getElementById('summary-avg-hr'),
+  summaryHrRange: document.getElementById('summary-hr-range'),
+  summaryAvgSpo2: document.getElementById('summary-avg-spo2'),
+  summarySpo2Status: document.getElementById('summary-spo2-status'),
+  summaryDuration: document.getElementById('summary-duration'),
+  summarySamples: document.getElementById('summary-samples'),
+
+  // Tabs & Tabel Riwayat
+  tabBtnSessions: document.getElementById('tab-btn-sessions'),
+  tabBtnRaw: document.getElementById('tab-btn-raw'),
+  viewSessionsTable: document.getElementById('view-sessions-table'),
+  viewRawTable: document.getElementById('view-raw-table'),
+  sessionsHistoryTbody: document.getElementById('sessions-history-tbody'),
 
   hrValue: document.getElementById('hr-value'),
   hrStatus: document.getElementById('hr-status-label'),
@@ -69,6 +131,309 @@ const el = {
   btnRefreshHistory: document.getElementById('btn-refresh-history'),
   btnExportCsv: document.getElementById('btn-export-csv')
 };
+
+// Helper Fetch dengan Token Otorisasi
+async function authFetch(url, options = {}) {
+  const headers = options.headers || {};
+  if (state.authToken) {
+    headers['Authorization'] = `Bearer ${state.authToken}`;
+  }
+  options.headers = headers;
+
+  const res = await fetch(url, options);
+  if (res.status === 401) {
+    // Sesi kedaluwarsa atau token tidak valid
+    logoutUser(false);
+    showLoginAlert('Sesi telah berakhir. Silakan masuk kembali.', 'error');
+    throw new Error('Unauthorized');
+  }
+  return res;
+}
+
+// ==================== Autentikasi Frontend ====================
+
+function showLoginAlert(msg, type = 'error') {
+  el.loginAlert.style.display = 'flex';
+  el.loginAlert.className = `alert-box alert-${type}`;
+  el.loginAlert.innerHTML = `<i class="fa-solid fa-circle-exclamation"></i> <span>${msg}</span>`;
+}
+
+function hideLoginAlert() {
+  el.loginAlert.style.display = 'none';
+}
+
+function showLoginView() {
+  el.loginView.style.display = 'flex';
+  el.dashboardView.style.display = 'none';
+  el.loginPassword.value = '';
+}
+
+function showDashboardView(user) {
+  el.loginView.style.display = 'none';
+  el.dashboardView.style.display = 'block';
+
+  // Perbarui UI User di Header
+  el.navUserName.textContent = user.full_name || user.username;
+  el.navUserRole.textContent = (user.role || 'operator').toUpperCase();
+  el.navUserRole.className = `role-badge role-${user.role}`;
+
+  // Tampilkan tombol admin jika peran adalah admin
+  if (user.role === 'admin') {
+    el.btnOpenUserModal.style.display = 'inline-flex';
+  } else {
+    el.btnOpenUserModal.style.display = 'none';
+  }
+
+  // Muat data awal dashboard
+  loadPatients();
+  loadInitialMeasurements();
+  loadSessionsHistory();
+  if (!vitalsChart) {
+    initChart();
+  }
+  connectRealtime();
+}
+
+async function checkAuth() {
+  if (!state.authToken) {
+    showLoginView();
+    return;
+  }
+
+  try {
+    const res = await authFetch('/api/auth/me');
+    const data = await res.json();
+    if (data.success && data.user) {
+      state.currentUser = data.user;
+      localStorage.setItem('healthguard_user', JSON.stringify(data.user));
+      showDashboardView(data.user);
+    } else {
+      logoutUser(false);
+    }
+  } catch (err) {
+    showLoginView();
+  }
+}
+
+async function loginUser(username, password) {
+  hideLoginAlert();
+  el.btnLoginSubmit.disabled = true;
+  el.btnLoginSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Memproses Masuk...';
+
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password })
+    });
+    const data = await res.json();
+
+    if (data.success && data.token) {
+      state.authToken = data.token;
+      state.currentUser = data.user;
+      localStorage.setItem('healthguard_token', data.token);
+      localStorage.setItem('healthguard_user', JSON.stringify(data.user));
+      showDashboardView(data.user);
+    } else {
+      showLoginAlert(data.error || 'Username atau kata sandi tidak cocok.');
+    }
+  } catch (err) {
+    showLoginAlert('Gagal tersambung ke backend: ' + err.message);
+  } finally {
+    el.btnLoginSubmit.disabled = false;
+    el.btnLoginSubmit.innerHTML = '<i class="fa-solid fa-right-to-bracket"></i> Masuk ke Dashboard';
+  }
+}
+
+async function logoutUser(notifyBackend = true) {
+  if (notifyBackend && state.authToken) {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${state.authToken}` }
+      });
+    } catch (e) {}
+  }
+
+  state.authToken = null;
+  state.currentUser = null;
+  localStorage.removeItem('healthguard_token');
+  localStorage.removeItem('healthguard_user');
+  showLoginView();
+}
+
+// Toggle Visibility Password Login
+el.btnTogglePw.addEventListener('click', () => {
+  const isPw = el.loginPassword.type === 'password';
+  el.loginPassword.type = isPw ? 'text' : 'password';
+  el.eyeIcon.className = isPw ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye';
+});
+
+// Event Submit Login Form
+el.loginForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const username = el.loginUsername.value.trim();
+  const password = el.loginPassword.value;
+  if (!username || !password) return;
+  loginUser(username, password);
+});
+
+// Event Tombol Logout
+el.btnLogout.addEventListener('click', () => {
+  if (confirm('Apakah Anda yakin ingin keluar dari sesi ini?')) {
+    logoutUser(true);
+  }
+});
+
+// ==================== Manajemen Pengguna Admin ====================
+
+function showAdminAlert(msg, type = 'error') {
+  el.adminUserAlert.style.display = 'flex';
+  el.adminUserAlert.className = `alert-box alert-${type}`;
+  el.adminUserAlert.innerHTML = `<i class="fa-solid fa-circle-info"></i> <span>${msg}</span>`;
+}
+
+function hideAdminAlert() {
+  el.adminUserAlert.style.display = 'none';
+}
+
+async function loadUsers() {
+  el.usersTbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted"><i class="fa-solid fa-spinner fa-spin"></i> Memuat daftar pengguna...</td></tr>`;
+
+  try {
+    const res = await authFetch('/api/admin/users');
+    const data = await res.json();
+
+    if (data.success && Array.isArray(data.users)) {
+      renderUsersTable(data.users);
+    } else {
+      el.usersTbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted">Gagal memuat pengguna: ${data.error || 'Unknown error'}</td></tr>`;
+    }
+  } catch (err) {
+    el.usersTbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted">Error memuat data: ${err.message}</td></tr>`;
+  }
+}
+
+function renderUsersTable(users) {
+  if (users.length === 0) {
+    el.usersTbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted">Belum ada pengguna terdaftar.</td></tr>`;
+    return;
+  }
+
+  el.usersTbody.innerHTML = '';
+  users.forEach(u => {
+    const tr = document.createElement('tr');
+    const isSelf = state.currentUser && state.currentUser.id === u.id;
+    const roleClass = u.role === 'admin' ? 'badge-admin' : 'badge-operator';
+    const dateStr = u.created_at ? new Date(u.created_at).toLocaleString('id-ID') : '-';
+
+    tr.innerHTML = `
+      <td><strong>#${u.id}</strong></td>
+      <td><code>${u.username}</code> ${isSelf ? '<span class="table-role-badge badge-operator" style="font-size:0.6rem;">Anda</span>' : ''}</td>
+      <td>${u.full_name}</td>
+      <td><span class="table-role-badge ${roleClass}">${u.role.toUpperCase()}</span></td>
+      <td><small class="text-muted">${dateStr}</small></td>
+      <td>
+        <button class="btn-danger-sm" data-user-id="${u.id}" data-username="${u.username}" ${isSelf ? 'disabled title="Tidak bisa menghapus akun sendiri"' : 'title="Hapus Pengguna"'}>
+          <i class="fa-solid fa-trash-can"></i> Hapus
+        </button>
+      </td>
+    `;
+    el.usersTbody.appendChild(tr);
+  });
+
+  // Pasang listener delete button
+  el.usersTbody.querySelectorAll('.btn-danger-sm').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const target = e.currentTarget;
+      const uid = target.getAttribute('data-user-id');
+      const uname = target.getAttribute('data-username');
+      if (confirm(`Yakin ingin menghapus pengguna '${uname}' dari database?`)) {
+        deleteUser(uid);
+      }
+    });
+  });
+}
+
+async function createUser(userData) {
+  hideAdminAlert();
+  const btn = document.getElementById('btn-save-user');
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Menyimpan ke Database...';
+
+  try {
+    const res = await authFetch('/api/admin/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(userData)
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      showAdminAlert(`Pengguna <strong>${data.user.username}</strong> (${data.user.role}) berhasil disimpan ke database!`, 'success');
+      el.formCreateUser.reset();
+      loadUsers();
+    } else {
+      showAdminAlert(data.error || 'Gagal menambahkan pengguna.');
+    }
+  } catch (err) {
+    showAdminAlert('Terjadi error saat menghubungi server: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = '<i class="fa-solid fa-user-check"></i> Simpan Pengguna ke Database';
+  }
+}
+
+async function deleteUser(userId) {
+  try {
+    const res = await authFetch(`/api/admin/users/${userId}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (data.success) {
+      showAdminAlert('Pengguna berhasil dihapus.', 'success');
+      loadUsers();
+    } else {
+      showAdminAlert(data.error || 'Gagal menghapus pengguna.');
+    }
+  } catch (err) {
+    showAdminAlert('Error saat menghapus pengguna: ' + err.message);
+  }
+}
+
+// Buka Modal Admin
+el.btnOpenUserModal.addEventListener('click', () => {
+  hideAdminAlert();
+  el.adminUserModal.style.display = 'flex';
+  loadUsers();
+});
+
+// Tutup Modal Admin
+el.btnCloseUserModal.addEventListener('click', () => {
+  el.adminUserModal.style.display = 'none';
+});
+
+// Klik di luar box untuk menutup modal
+el.adminUserModal.addEventListener('click', (e) => {
+  if (e.target === el.adminUserModal) {
+    el.adminUserModal.style.display = 'none';
+  }
+});
+
+// Muat Ulang Daftar User
+el.btnReloadUsers.addEventListener('click', () => {
+  loadUsers();
+});
+
+// Submit Form Buat Pengguna Baru
+el.formCreateUser.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const username = el.newUsername.value.trim();
+  const fullName = el.newFullName.value.trim();
+  const password = el.newPassword.value;
+  const role = el.newRole.value;
+
+  if (!username || !fullName || !password) return;
+  createUser({ username, full_name: fullName, password, role });
+});
 
 // Inisialisasi Chart.js
 let vitalsChart;
@@ -202,6 +567,16 @@ function handleIncomingMessage(msg) {
   if (!msg || !msg.type) return;
 
   switch (msg.type) {
+    case 'init':
+      if (msg.data) {
+        setMqttStatus(Boolean(msg.data.mqtt_connected), msg.data.mqtt_connected ? 'Terhubung (MQTT Broker)' : 'Menunggu Broker MQTT');
+        el.simToggle.checked = Boolean(msg.data.simulator_enabled);
+        state.isSimulatorOn = Boolean(msg.data.simulator_enabled);
+        if (msg.data.active_session) {
+          updateSessionUI(msg.data.active_session);
+        }
+      }
+      break;
     case 'vitals':
       updateVitals(msg.data);
       break;
@@ -211,13 +586,21 @@ function handleIncomingMessage(msg) {
     case 'session_update':
       updateSessionUI(msg.data);
       break;
-    case 'mqtt_status':
-      setMqttStatus(msg.connected, msg.message);
+    case 'session_completed':
+      handleSessionCompleted(msg.data);
       break;
-    case 'simulator_status':
-      el.simToggle.checked = msg.enabled;
-      state.isSimulatorOn = msg.enabled;
+    case 'mqtt_status': {
+      const connected = msg.data ? msg.data.connected : msg.connected;
+      const message = msg.data ? msg.data.message : msg.message;
+      setMqttStatus(connected, message);
       break;
+    }
+    case 'simulator_status': {
+      const enabled = msg.data ? msg.data.enabled : msg.enabled;
+      el.simToggle.checked = Boolean(enabled);
+      state.isSimulatorOn = Boolean(enabled);
+      break;
+    }
   }
 }
 
@@ -426,50 +809,275 @@ function addHistoryRow(item) {
   el.historyTbody.insertBefore(tr, el.historyTbody.firstChild);
 }
 
-// Timer Sesi
-function startTimer() {
+// Hitung Mundur & Progress Bar Sesi
+function startCountdown(durationSeconds) {
+  state.sessionDuration = durationSeconds;
   state.sessionStartTime = Date.now();
   if (state.timerInterval) clearInterval(state.timerInterval);
 
-  state.timerInterval = setInterval(() => {
-    const diff = Math.floor((Date.now() - state.sessionStartTime) / 1000);
-    const m = String(Math.floor(diff / 60)).padStart(2, '0');
-    const s = String(diff % 60).padStart(2, '0');
-    el.sessionTimer.textContent = `${m}:${s}`;
-  }, 1000);
+  el.sessionProgressWrapper.style.display = 'block';
+  el.sessionCountdown.classList.add('countdown-active');
+
+  const updateTick = () => {
+    const elapsed = (Date.now() - state.sessionStartTime) / 1000;
+    const remaining = Math.max(0, Math.ceil(state.sessionDuration - elapsed));
+    const percent = Math.min(100, Math.max(0, (elapsed / state.sessionDuration) * 100));
+
+    el.sessionCountdown.textContent = `${remaining}s tersisa`;
+    el.sessionProgressFill.style.width = `${percent}%`;
+    el.sessionProgressPercent.textContent = `${Math.round(percent)}%`;
+
+    if (remaining <= 0) {
+      clearInterval(state.timerInterval);
+      state.timerInterval = null;
+      el.sessionCountdown.textContent = 'Menghitung rata-rata...';
+    }
+  };
+
+  updateTick();
+  state.timerInterval = setInterval(updateTick, 200);
 }
 
-function stopTimer() {
+function stopCountdown() {
   if (state.timerInterval) {
     clearInterval(state.timerInterval);
     state.timerInterval = null;
+  }
+  el.sessionProgressWrapper.style.display = 'none';
+  el.sessionCountdown.classList.remove('countdown-active');
+  el.sessionCountdown.textContent = 'Standby';
+  el.sessionProgressFill.style.width = '0%';
+  el.sessionProgressPercent.textContent = '0%';
+}
+
+function resetSessionMetrics() {
+  state.metrics = {
+    hr: { min: null, max: null, sum: 0, count: 0 },
+    spo2: { min: null, max: null, sum: 0, count: 0 }
+  };
+  el.hrMin.textContent = '--';
+  el.hrAvg.textContent = '--';
+  el.hrMax.textContent = '--';
+  el.spo2Min.textContent = '--';
+  el.spo2Avg.textContent = '--';
+  el.spo2Max.textContent = '--';
+  if (vitalsChart) {
+    vitalsChart.data.labels = [];
+    vitalsChart.data.datasets[0].data = [];
+    vitalsChart.data.datasets[1].data = [];
+    vitalsChart.update('none');
   }
 }
 
 // Pembaruan Sesi di UI
 function updateSessionUI(session) {
   if (session && session.status === 'authorized') {
+    const isNewSession = !state.activeSession || state.activeSession.session_id !== session.session_id;
     state.activeSession = session;
+    if (isNewSession) {
+      resetSessionMetrics();
+    }
     el.sessionBadge.className = 'badge active';
-    el.sessionBadge.textContent = 'SESI AKTIF';
+    el.sessionBadge.textContent = 'MENGAMBIL DATA';
     el.btnStart.disabled = true;
     el.btnStop.disabled = false;
 
     el.currentSessionId.textContent = session.session_id;
     el.currentPatientName.textContent = session.patient_id;
-    el.esp32DetailMsg.textContent = 'Otorisasi berhasil dikirim ke health/' + (session.device_id || 'device01') + '/session';
-    startTimer();
+    el.esp32DetailMsg.textContent = `Perintah dikirim ke ESP32 [${session.device_id || 'device01'}]. Mengumpulkan data telemetri (${session.duration_seconds || 30}s)...`;
+    startCountdown(session.duration_seconds || 30);
   } else {
     state.activeSession = null;
     el.sessionBadge.className = 'badge';
-    el.sessionBadge.textContent = 'TIDAK ADA SESI AKTIF';
+    el.sessionBadge.textContent = 'STANDBY';
     el.btnStart.disabled = false;
     el.btnStop.disabled = true;
 
     el.currentSessionId.textContent = '-';
     el.currentPatientName.textContent = '-';
-    el.esp32DetailMsg.textContent = 'Sesi telah dihentikan';
-    stopTimer();
+    el.esp32DetailMsg.textContent = 'Perangkat standby. Klik tombol untuk mulai mengambil data.';
+    stopCountdown();
+  }
+}
+
+// Penanganan Ketika Sesi Selesai & Rata-Rata Telah Dihitung
+function handleSessionCompleted(summary) {
+  stopCountdown();
+  updateSessionUI(null);
+
+  if (summary) {
+    // Tampilkan hasil rata-rata akhir pada kartu utama dashboard
+    if (typeof summary.avg_heart_rate === 'number') {
+      el.hrValue.textContent = summary.avg_heart_rate;
+      el.hrAvg.textContent = `${summary.avg_heart_rate} BPM`;
+      if (summary.min_heart_rate) el.hrMin.textContent = `${summary.min_heart_rate} BPM`;
+      if (summary.max_heart_rate) el.hrMax.textContent = `${summary.max_heart_rate} BPM`;
+      el.hrValidBadge.className = 'validity-badge valid';
+      el.hrValidBadge.textContent = `Rata-Rata (${summary.duration_seconds || 30}s)`;
+    }
+    if (typeof summary.avg_spo2 === 'number') {
+      el.spo2Value.textContent = summary.avg_spo2;
+      el.spo2Avg.textContent = `${summary.avg_spo2}%`;
+      el.spo2ValidBadge.className = 'validity-badge valid';
+      el.spo2ValidBadge.textContent = `Rata-Rata (${summary.duration_seconds || 30}s)`;
+    }
+    el.esp32DetailMsg.textContent = `Sesi selesai (${summary.total_samples || 0} sampel). Rata-rata: ${summary.avg_heart_rate ?? '--'} BPM | SpO2: ${summary.avg_spo2 ?? '--'}%`;
+
+    showSummaryModal(summary);
+  }
+
+  loadSessionsHistory();
+}
+
+// Tampilkan Modal Ringkasan Rata-Rata
+function showSummaryModal(s) {
+  el.summaryModal.style.display = 'flex';
+  el.summaryMetaText.textContent = `Pemeriksaan selesai pada pasien ${s.patient_id} selama ${s.duration_seconds || 30} detik`;
+
+  el.summaryAvgHr.textContent = (typeof s.avg_heart_rate === 'number') ? s.avg_heart_rate : '--';
+  el.summaryHrRange.textContent = (s.min_heart_rate && s.max_heart_rate) ? `${s.min_heart_rate} - ${s.max_heart_rate} BPM` : 'Stabil';
+
+  el.summaryAvgSpo2.textContent = (typeof s.avg_spo2 === 'number') ? s.avg_spo2 : '--';
+  if (s.avg_spo2 >= 95) {
+    el.summarySpo2Status.innerHTML = '<span style="color:#10b981;">Optimal (&ge;95%)</span>';
+  } else if (s.avg_spo2 >= 90) {
+    el.summarySpo2Status.innerHTML = '<span style="color:#f59e0b;">Waspada (90-94%)</span>';
+  } else if (s.avg_spo2 > 0) {
+    el.summarySpo2Status.innerHTML = '<span style="color:#ef4444;">Hipoksia (<90%)</span>';
+  } else {
+    el.summarySpo2Status.textContent = 'Belum terukur';
+  }
+
+  el.summaryDuration.textContent = `${s.duration_seconds || 30} Detik`;
+  el.summarySamples.textContent = `${s.total_samples || 0} paket data`;
+
+  el.summaryDiagnosisTitle.textContent = s.diagnosis || 'Pemeriksaan Selesai';
+  if (s.avg_heart_rate && s.avg_spo2) {
+    el.summaryDiagnosisDesc.textContent = `Berdasarkan ${s.total_samples} sampel data valid selama ${s.duration_seconds || 30} detik, denyut nadi rata-rata tercatat ${s.avg_heart_rate} BPM dan saturasi oksigen darah rata-rata ${s.avg_spo2}%.`;
+  } else {
+    el.summaryDiagnosisDesc.textContent = 'Sensor tidak mendeteksi cukup kontak jari selama durasi pemeriksaan berlangsung.';
+  }
+}
+
+// Tutup Modal Ringkasan
+el.btnCloseSummaryModal.addEventListener('click', () => {
+  el.summaryModal.style.display = 'none';
+});
+el.btnDoneSummary.addEventListener('click', () => {
+  el.summaryModal.style.display = 'none';
+});
+el.summaryModal.addEventListener('click', (e) => {
+  if (e.target === el.summaryModal) {
+    el.summaryModal.style.display = 'none';
+  }
+});
+
+// Ganti Tampilan Tab Riwayat
+el.tabBtnSessions.addEventListener('click', () => {
+  el.tabBtnSessions.classList.add('active');
+  el.tabBtnRaw.classList.remove('active');
+  el.viewSessionsTable.style.display = 'block';
+  el.viewRawTable.style.display = 'none';
+});
+
+el.tabBtnRaw.addEventListener('click', () => {
+  el.tabBtnRaw.classList.add('active');
+  el.tabBtnSessions.classList.remove('active');
+  el.viewRawTable.style.display = 'block';
+  el.viewSessionsTable.style.display = 'none';
+});
+
+// Update Label Tombol Mulai saat Durasi Dipilih
+el.durationSelect.addEventListener('change', () => {
+  const dur = el.durationSelect.value;
+  el.btnStart.innerHTML = `<i class="fa-solid fa-play"></i> Mulai Pengambilan Data (${dur}s)`;
+});
+
+// Muat Riwayat Rata-Rata Sesi dari Database
+async function loadSessionsHistory() {
+  try {
+    const res = await authFetch('/api/sessions/history');
+    const data = await res.json();
+    if (data.success && Array.isArray(data.sessions)) {
+      renderSessionsHistory(data.sessions);
+    }
+  } catch (err) {
+    console.warn('Gagal memuat riwayat sesi:', err.message);
+  }
+}
+
+function renderSessionsHistory(sessions) {
+  if (sessions.length === 0) {
+    el.sessionsHistoryTbody.innerHTML = `<tr><td colspan="8" class="text-center text-muted">Belum ada riwayat sesi pengukuran yang selesai.</td></tr>`;
+    return;
+  }
+
+  el.sessionsHistoryTbody.innerHTML = '';
+  sessions.forEach(s => {
+    const tr = document.createElement('tr');
+    const timeStr = s.ended_at ? new Date(s.ended_at).toLocaleTimeString('id-ID') : (s.started_at ? new Date(s.started_at).toLocaleTimeString('id-ID') : '-');
+    const avgBpmStr = (typeof s.avg_heart_rate === 'number') ? `${s.avg_heart_rate} BPM` : '-';
+    const avgSpo2Str = (typeof s.avg_spo2 === 'number') ? `${s.avg_spo2}%` : '-';
+
+    const bpmColor = (s.avg_heart_rate >= 60 && s.avg_heart_rate <= 100) ? '#10b981' : '#f59e0b';
+    const spo2Color = (s.avg_spo2 >= 95) ? '#10b981' : '#f59e0b';
+
+    tr.innerHTML = `
+      <td><code>${timeStr}</code></td>
+      <td><code>${s.session_id ? s.session_id.substring(0, 16) + '...' : '-'}</code></td>
+      <td><strong style="color: #22d3ee;">${s.patient_id}</strong></td>
+      <td><span class="badge" style="font-size:0.7rem;">${s.duration_seconds || 30}s</span></td>
+      <td style="color: ${bpmColor}; font-weight: bold;">${avgBpmStr}</td>
+      <td style="color: ${spo2Color}; font-weight: bold;">${avgSpo2Str}</td>
+      <td>${s.total_samples || 0}</td>
+      <td><span class="table-role-badge badge-operator" style="font-size:0.7rem;">${s.diagnosis || s.status}</span></td>
+    `;
+    el.sessionsHistoryTbody.appendChild(tr);
+  });
+}
+
+// Muat Daftar Pasien dari Database
+async function loadPatients() {
+  try {
+    const res = await authFetch('/api/patients');
+    const data = await res.json();
+    if (data.success && Array.isArray(data.patients)) {
+      el.patientSelect.innerHTML = '';
+      data.patients.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.patient_id;
+        opt.textContent = `${p.patient_id} — ${p.display_name} (Lahir: ${p.birth_year || '-'})`;
+        el.patientSelect.appendChild(opt);
+      });
+    }
+  } catch (err) {
+    console.warn('Gagal memuat pasien:', err.message);
+  }
+}
+
+// Muat Riwayat Pengukuran Database Awal
+async function loadInitialMeasurements() {
+  try {
+    const res = await authFetch('/api/measurements?limit=15');
+    const data = await res.json();
+    if (data.success && Array.isArray(data.measurements) && data.measurements.length > 0) {
+      el.historyTbody.innerHTML = '';
+      data.measurements.reverse().forEach(m => {
+        const timeStr = m.measured_at ? new Date(m.measured_at).toLocaleTimeString('id-ID') : '-';
+        addHistoryRow({
+          time: timeStr,
+          session_id: m.session_id,
+          patient_id: m.patient_id,
+          heart_rate_bpm: m.heart_rate_bpm || '-',
+          spo2_percent: m.spo2_percent || '-',
+          finger_detected: m.finger_detected,
+          hr_valid: m.hr_valid,
+          spo2_valid: m.spo2_valid
+        });
+      });
+    }
+  } catch (err) {
+    console.warn('Gagal memuat riwayat pengukuran:', err.message);
   }
 }
 
@@ -477,12 +1085,13 @@ function updateSessionUI(session) {
 el.btnStart.addEventListener('click', async () => {
   const patientId = el.patientSelect.value;
   const deviceId = el.deviceIdInput.value.trim() || 'device01';
+  const duration = parseInt(el.durationSelect.value, 10) || 30;
 
   try {
-    const res = await fetch('/api/sessions/start', {
+    const res = await authFetch('/api/sessions/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patient_id: patientId, device_id: deviceId })
+      body: JSON.stringify({ patient_id: patientId, device_id: deviceId, duration_seconds: duration })
     });
     const data = await res.json();
     if (data.success) {
@@ -491,21 +1100,24 @@ el.btnStart.addEventListener('click', async () => {
       alert('Gagal memulai sesi: ' + (data.error || 'Unknown error'));
     }
   } catch (e) {
-    console.error(e);
-    alert('Gagal menghubungi backend: ' + e.message);
+    if (e.message !== 'Unauthorized') {
+      alert('Gagal menghubungi backend: ' + e.message);
+    }
   }
 });
 
 el.btnStop.addEventListener('click', async () => {
   const deviceId = el.deviceIdInput.value.trim() || 'device01';
   try {
-    const res = await fetch('/api/sessions/stop', {
+    const res = await authFetch('/api/sessions/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ device_id: deviceId })
     });
     const data = await res.json();
-    if (data.success) {
+    if (data.success && data.summary) {
+      handleSessionCompleted(data.summary);
+    } else {
       updateSessionUI(null);
     }
   } catch (e) {
@@ -517,7 +1129,7 @@ el.btnStop.addEventListener('click', async () => {
 el.simToggle.addEventListener('change', async (e) => {
   const enabled = e.target.checked;
   try {
-    await fetch('/api/simulator/toggle', {
+    await authFetch('/api/simulator/toggle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled })
@@ -525,6 +1137,12 @@ el.simToggle.addEventListener('change', async (e) => {
   } catch (err) {
     console.error(err);
   }
+});
+
+// Tombol Muat Ulang Riwayat
+el.btnRefreshHistory.addEventListener('click', () => {
+  loadSessionsHistory();
+  loadInitialMeasurements();
 });
 
 // Bersihkan Grafik
@@ -543,9 +1161,9 @@ el.btnExportCsv.addEventListener('click', () => {
     alert('Belum ada data pengukuran untuk diunduh.');
     return;
   }
-  let csv = 'Waktu,ID_Sesi,ID_Pasien,Heart_Rate_BPM,SpO2_Percent,Jari_Terdeteksi,Valid\\n';
+  let csv = 'Waktu,ID_Sesi,ID_Pasien,Heart_Rate_BPM,SpO2_Percent,Jari_Terdeteksi,Valid\n';
   state.vitalsHistory.forEach(r => {
-    csv += `"${r.time}","${r.session_id}","${r.patient_id}",${r.heart_rate_bpm},${r.spo2_percent},${r.finger_detected},${r.hr_valid && r.spo2_valid}\\n`;
+    csv += `"${r.time}","${r.session_id}","${r.patient_id}",${r.heart_rate_bpm},${r.spo2_percent},${r.finger_detected},${r.hr_valid && r.spo2_valid}\n`;
   });
 
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -559,6 +1177,5 @@ el.btnExportCsv.addEventListener('click', () => {
 
 // Inisialisasi saat Halaman Dimuat
 window.addEventListener('DOMContentLoaded', () => {
-  initChart();
-  connectRealtime();
+  checkAuth();
 });

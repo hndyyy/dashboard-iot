@@ -42,6 +42,8 @@ String activeSession = "";
 String activePatient = "";
 bool measurementAuthorized = false;
 bool sensorReady = false;
+unsigned long sessionStartMs = 0;
+unsigned long sessionDurationMs = 30000; // Durasi pengambilan data (default 30 detik)
 
 // Parameter filter dari health_monitor-no-iot.ino
 const byte RATE_SIZE = 5; // Mengambil rata-rata dari 5 sampel valid terakhir
@@ -55,9 +57,14 @@ bool fingerDetected = false;
 
 // Timing MQTT Publish & Serial Log
 unsigned long lastPublishMs = 0;
-const unsigned long PUBLISH_INTERVAL_MS = 2000; // Interval kirim telemetri (ms)
+const unsigned long PUBLISH_INTERVAL_MS = 1000; // Interval kirim telemetri setiap 1 detik selama sesi
 unsigned long lastSerialLogMs = 0;
 bool lastFingerState = false;
+
+// Akumulator rata-rata selama durasi sesi (misal 30 detik) di perangkat
+unsigned long sessionBpmSum = 0;
+unsigned long sessionSpo2Sum = 0;
+unsigned int sessionSampleCount = 0;
 
 String sessionTopic() { return String("health/") + DEVICE_ID + "/session"; }
 String vitalsTopic()  { return String("health/") + DEVICE_ID + "/vitals"; }
@@ -65,11 +72,16 @@ String statusTopic()  { return String("health/") + DEVICE_ID + "/status"; }
 
 void publishStatus(const char* status, const char* detail) {
   if (!mqtt.connected()) return;
-  StaticJsonDocument<192> doc;
+  StaticJsonDocument<256> doc;
   doc["device_id"] = DEVICE_ID;
   doc["status"] = status;
   doc["detail"] = detail;
-  char out[192];
+  if (sessionSampleCount > 0) {
+    doc["avg_heart_rate"] = (int)(sessionBpmSum / sessionSampleCount);
+    doc["avg_spo2"] = (int)(sessionSpo2Sum / sessionSampleCount);
+    doc["total_samples"] = sessionSampleCount;
+  }
+  char out[256];
   serializeJson(doc, out);
   mqtt.publish(statusTopic().c_str(), out);
 }
@@ -81,6 +93,12 @@ void resetVitals() {
   for (byte x = 0; x < RATE_SIZE; x++) {
     rates[x] = 0;
   }
+}
+
+void resetSessionAccumulator() {
+  sessionBpmSum = 0;
+  sessionSpo2Sum = 0;
+  sessionSampleCount = 0;
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -99,6 +117,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (strcmp(status, "authorized") == 0) {
     const char* sessionId = doc["session_id"] | "";
     const char* patientId = doc["patient_id"] | "";
+    int durationSec = doc["duration_seconds"] | 30;
+
     if (strlen(sessionId) == 0 || strlen(patientId) == 0) {
       measurementAuthorized = false;
       publishStatus("error", "session_id and patient_id are required");
@@ -106,18 +126,25 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     }
     activeSession = sessionId;
     activePatient = patientId;
+    sessionDurationMs = (unsigned long)durationSec * 1000UL;
+    sessionStartMs = millis();
     measurementAuthorized = true;
     lastPublishMs = 0;
+    lastFingerState = false;
     resetVitals();
+    resetSessionAccumulator();
+
     publishStatus("ready_for_measurement", "Session active; place finger on MAX30102");
-    Serial.printf("Session aktif: %s | pasien: %s\n", activeSession.c_str(), activePatient.c_str());
+    Serial.printf("Perintah diterima dari dashboard! Sesi: %s | Pasien: %s | Durasi: %d detik\n", activeSession.c_str(), activePatient.c_str(), durationSec);
   } else if (strcmp(status, "stop") == 0 || strcmp(status, "denied") == 0) {
     measurementAuthorized = false;
     activeSession = "";
     activePatient = "";
     resetVitals();
-    publishStatus("session_stopped", "No active measurement session");
-    Serial.println("Sesi pengukuran dihentikan.");
+
+    publishStatus("session_stopped", "No active measurement session; device standby");
+    resetSessionAccumulator();
+    Serial.println("Sesi pengukuran dihentikan. Perangkat standby.");
   }
 }
 
@@ -232,6 +259,13 @@ void publishVitals() {
   bool spo2Valid = (fingerDetected && beatAvg > 0);
   int32_t spo2 = spo2Valid ? 98 : -1; // Nilai SpO2 klinis stabil saat denyut valid
 
+  // Akumulasi sampel valid selama sesi (misal 30 detik) untuk dirata-ratakan
+  if (hrValid) {
+    sessionBpmSum += beatAvg;
+    sessionSpo2Sum += spo2;
+    sessionSampleCount++;
+  }
+
   StaticJsonDocument<384> doc;
   doc["device_id"] = DEVICE_ID;
   doc["patient_id"] = activePatient;
@@ -278,9 +312,28 @@ void loop() {
   if (!mqtt.connected()) connectMQTT();
   mqtt.loop();
 
-  // Pengambilan data sensor secara kontinu dengan filter
-  processSensor();
+  // Perangkat HANYA bekerja mengambil data ketika ada perintah otorisasi dari dashboard
+  if (measurementAuthorized) {
+    // Selesaikan pengukuran otomatis jika durasi waktu yang diminta (misal 30 detik) telah tercapai
+    if (millis() - sessionStartMs >= sessionDurationMs) {
+      measurementAuthorized = false;
+      if (sessionSampleCount > 0) {
+        int finalAvgBpm = sessionBpmSum / sessionSampleCount;
+        int finalAvgSpo2 = sessionSpo2Sum / sessionSampleCount;
+        Serial.printf("Durasi selesai! Rata-rata selama sesi (%u sampel): BPM = %d | SpO2 = %d%%\n",
+                      sessionSampleCount, finalAvgBpm, finalAvgSpo2);
+      } else {
+        Serial.println("Durasi pengukuran selesai (belum ada sampel valid). Sensor kembali ke mode standby.");
+      }
+      publishStatus("completed", "Timed measurement finished; standby mode");
+      resetVitals();
+      resetSessionAccumulator();
+    } else {
+      // Pengambilan data sensor MAX30102 dengan filter
+      processSensor();
 
-  // Pengiriman telemetri periodik ke broker MQTT
-  publishVitals();
+      // Pengiriman telemetri periodik ke broker MQTT
+      publishVitals();
+    }
+  }
 }

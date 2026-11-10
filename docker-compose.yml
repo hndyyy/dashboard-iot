@@ -5,7 +5,7 @@ services:
     container_name: health-mosquitto
     restart: unless-stopped
     ports:
-      - "1883:1883"
+      - "${MQTT_PORT:-1883}:1883"
     volumes:
       - mosquitto_config:/mosquitto/config
       - mosquitto_data:/mosquitto/data
@@ -19,17 +19,17 @@ services:
     container_name: health-mariadb
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_DATABASE: healthguard
-      MYSQL_USER: healthuser
-      MYSQL_PASSWORD: healthpass
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "3306:3306"
+      - "${DB_PORT:-3306}:3306"
     volumes:
       - db_data:/var/lib/mysql
       - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -u healthuser --password=healthpass || exit 1"]
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -u ${DB_USER} --password=${DB_PASSWORD} || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -45,18 +45,21 @@ services:
     container_name: health-dashboard
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:3000"
     environment:
-      PORT: 3000
-      MQTT_BROKER_URL: mqtt://mosquitto:1883
-      MQTT_USER: nodered
-      MQTT_PASS: PASSWORD_NODE_RED
-      DEFAULT_DEVICE_ID: device01
-      DB_HOST: database
-      DB_PORT: 3306
-      DB_USER: healthuser
-      DB_PASSWORD: healthpass
-      DB_NAME: healthguard
+      PORT: ${PORT:-3000}
+      MQTT_BROKER_URL: ${MQTT_BROKER_URL}
+      MQTT_USER: ${MQTT_USER}
+      MQTT_PASS: ${MQTT_PASS}
+      DEFAULT_DEVICE_ID: ${DEFAULT_DEVICE_ID}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      ADMIN_FULLNAME: ${ADMIN_FULLNAME:-Administrator}
     volumes:
       - app_data:/app/data
     depends_on:
