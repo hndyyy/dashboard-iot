@@ -2,11 +2,23 @@
 CREATE DATABASE IF NOT EXISTS healthguard;
 USE healthguard;
 
--- 1. Tabel Pasien (Sesuai schema.sql)
+-- 1. Tabel Pasien (Identitas KTP & Master Subjek)
 CREATE TABLE IF NOT EXISTS patients (
   patient_id VARCHAR(64) PRIMARY KEY,
+  nik VARCHAR(32) NULL,
   display_name VARCHAR(128) NOT NULL,
-  birth_year INT,
+  birth_place VARCHAR(64) NULL,
+  birth_date VARCHAR(32) NULL,
+  birth_year INT NULL,
+  gender VARCHAR(24) NULL,
+  blood_type VARCHAR(16) NULL,
+  address TEXT NULL,
+  village_district VARCHAR(128) NULL,
+  city_province VARCHAR(128) NULL,
+  religion VARCHAR(32) NULL,
+  marital_status VARCHAR(32) NULL,
+  occupation VARCHAR(64) NULL,
+  phone VARCHAR(32) NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -22,6 +34,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   max_heart_rate INT NULL,
   total_samples INT NOT NULL DEFAULT 0,
   diagnosis VARCHAR(128) NULL,
+  crypto_algorithm VARCHAR(64) NULL,
+  signature_ed25519 VARCHAR(128) NULL,
   status ENUM('authorized','completed','cancelled','expired') NOT NULL,
   started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   ended_at TIMESTAMP NULL,
@@ -39,6 +53,8 @@ CREATE TABLE IF NOT EXISTS measurements (
   finger_detected TINYINT(1) NOT NULL DEFAULT 0,
   hr_valid TINYINT(1) NOT NULL DEFAULT 0,
   spo2_valid TINYINT(1) NOT NULL DEFAULT 0,
+  crypto_verified TINYINT(1) NOT NULL DEFAULT 0,
+  packet_seq BIGINT NULL,
   measured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -1,35 +1,76 @@
 /*
-  ESP32 + MAX30102 + MQTT (tanpa RFID)
+  ESP32 + MAX30102 + MQTT dengan Keamanan Hibrida Ascon-AEAD128 & EdDSA (Ed25519)
 
-  Alur:
-  1. Backend/operator memilih pasien dan membuat session.
-  2. Backend mengirim ke health/device01/session:
-     {"status":"authorized","session_id":"session-demo-001","patient_id":"patient001"}
-  3. ESP32 menunggu jari diletakkan pada MAX30102, lalu mengirim hasil ke /vitals.
-  4. Untuk menghentikan sesi, kirim {"status":"stop"} ke topik /session.
+  Alur Keamanan (Encrypt-then-Sign):
+  1. Backend mengirim perintah sesi terenkripsi Ascon-AEAD128 + ditandatangani Ed25519
+     ke topik health/{device_id}/session.
+  2. ESP32 memverifikasi tanda tangan Ed25519 Server -> memeriksa nomor urut (anti-replay) ->
+     mendekripsi dan memverifikasi tag Ascon-AEAD128 -> menjalankan sesi pengukuran.
+  3. Selama sesi aktif, ESP32 membaca sensor MAX30102 (algoritma PBA heartRate.h,
+     filter rentang 40-180 BPM, moving average 5 sampel) lalu mengenkripsi payload JSON
+     dengan Ascon-AEAD128 (nonce 128-bit dari hardware TRNG esp_fill_random) dan
+     menandatanganinya dengan private key Ed25519 perangkat sebelum dikirim ke /vitals dan /status.
+
+  Untuk menghasilkan kunci kriptografi yang cocok antara Backend (.env) dan ESP32:
+    cd dashboard && npm run keygen
 
   Catatan: hasil MAX30102 adalah pembacaan prototipe, bukan diagnosis medis.
-  Pemfilteran denyut nadi menggunakan algoritma PBA (heartRate.h) dengan
-  filtering rentang wajar (40-180 BPM) dan perataan sampel (moving average)
-  yang diadopsi dari health_monitor-no-iot.ino.
 */
 
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
+#include <esp_system.h>
 #include "MAX30105.h"
 #include "heartRate.h"
+#include "crypto_envelope.h"
 
-// Konfigurasi Wi-Fi & MQTT
+// ==================== Konfigurasi Wi-Fi & MQTT ====================
 const char* WIFI_SSID = "WIFI_SSID";
 const char* WIFI_PASS = "WIFI_PASSWORD";
 
-const char* MQTT_HOST = "";
+const char* MQTT_HOST = "192.168.1.100";
 const uint16_t MQTT_PORT = 1883;
 const char* MQTT_USER = "MQTT_USER";
 const char* MQTT_PASS = "MQTT_PASSWORD";
-const char* DEVICE_ID = "DEVICE_ID";
+const char* DEVICE_ID = "device01";
+
+// ==================== Konfigurasi Kunci Kriptografi ====================
+// Ganti ketiga array kunci di bawah menggunakan keluaran perintah:
+//   cd dashboard && npm run keygen
+// Pastikan nilainya sama dengan ASCON_SHARED_KEY, DEVICE_ED25519_PUBLIC_KEY,
+// dan SERVER_ED25519_SEED (public key-nya) pada file .env backend.
+
+// 1. Kunci Simetris Ascon-AEAD128 (16 byte / 128-bit)
+const uint8_t ASCON_SHARED_KEY[16] = {
+  0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+  0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+};
+
+// 2. Private Seed Ed25519 Perangkat ESP32 (32 byte / 256-bit)
+const uint8_t DEVICE_ED25519_SEED[32] = {
+  0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+  0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+  0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+  0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
+};
+
+// 3. Public Key Ed25519 Backend Server (32 byte / 256-bit) untuk memverifikasi perintah /session
+const uint8_t SERVER_ED25519_PUBKEY[32] = {
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+// Kunci Ed25519 perangkat yang diturunkan saat setup()
+uint8_t deviceEdPublicKey[32];
+uint8_t deviceEdSecretKey[64];
+
+// Anti-replay sequence counters
+uint32_t txSeqCounter = 0;
+uint32_t lastServerSeq = 0;
 
 #define I2C_SDA 21
 #define I2C_SCL 22
@@ -47,7 +88,7 @@ unsigned long sessionDurationMs = 30000; // Durasi pengambilan data (default 30 
 
 // Parameter filter dari health_monitor-no-iot.ino
 const byte RATE_SIZE = 5; // Mengambil rata-rata dari 5 sampel valid terakhir
-byte rates[RATE_SIZE]; 
+byte rates[RATE_SIZE];
 byte rateSpot = 0;
 long lastBeat = 0;
 
@@ -70,9 +111,49 @@ String sessionTopic() { return String("health/") + DEVICE_ID + "/session"; }
 String vitalsTopic()  { return String("health/") + DEVICE_ID + "/vitals"; }
 String statusTopic()  { return String("health/") + DEVICE_ID + "/status"; }
 
+void printHexBytes(const char* label, const uint8_t* buf, size_t len) {
+  Serial.print(label);
+  for (size_t i = 0; i < len; i++) {
+    if (buf[i] < 0x10) Serial.print('0');
+    Serial.print(buf[i], HEX);
+  }
+  Serial.println();
+}
+
+/**
+ * Enkripsi payload JSON dengan Ascon-AEAD128 + tanda tangan Ed25519, lalu publish via MQTT.
+ */
+bool publishSecureJson(const String& topic, const char* plaintextJson) {
+  if (!mqtt.connected()) return false;
+
+  uint8_t nonce[16];
+  esp_fill_random(nonce, sizeof(nonce)); // Hardware TRNG ESP32 (128-bit nonce unik)
+
+  txSeqCounter++;
+  char envelopeBuf[1536];
+  int len = hg_wrap_envelope(
+    topic.c_str(),
+    DEVICE_ID,
+    txSeqCounter,
+    ASCON_SHARED_KEY,
+    nonce,
+    deviceEdSecretKey,
+    plaintextJson,
+    envelopeBuf,
+    sizeof(envelopeBuf)
+  );
+
+  if (len <= 0) {
+    Serial.println("[!] Gagal membungkus amplop Ascon-AEAD128 + Ed25519");
+    return false;
+  }
+
+  return mqtt.publish(topic.c_str(), envelopeBuf);
+}
+
 void publishStatus(const char* status, const char* detail) {
   if (!mqtt.connected()) return;
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<320> doc;
   doc["device_id"] = DEVICE_ID;
   doc["status"] = status;
   doc["detail"] = detail;
@@ -81,9 +162,9 @@ void publishStatus(const char* status, const char* detail) {
     doc["avg_spo2"] = (int)(sessionSpo2Sum / sessionSampleCount);
     doc["total_samples"] = sessionSampleCount;
   }
-  char out[256];
-  serializeJson(doc, out);
-  mqtt.publish(statusTopic().c_str(), out);
+  char plainOut[320];
+  serializeJson(doc, plainOut);
+  publishSecureJson(statusTopic(), plainOut);
 }
 
 void resetVitals() {
@@ -102,14 +183,93 @@ void resetSessionAccumulator() {
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
-  if (String(topic) != sessionTopic()) return;
+  String topicStr(topic);
+  if (topicStr != sessionTopic()) return;
+
+  if (length >= 1536) {
+    Serial.println("[!] Amplop MQTT terlalu besar, ditolak.");
+    return;
+  }
 
   String body;
+  body.reserve(length + 1);
   for (unsigned int i = 0; i < length; i++) body += (char)payload[i];
 
+  // 1. Parse amplop keamanan Ascon-AEAD128 + Ed25519
+  StaticJsonDocument<1536> envDoc;
+  if (deserializeJson(envDoc, body)) {
+    Serial.println("[!] JSON amplop sesi tidak valid.");
+    publishStatus("error", "Invalid secure session envelope JSON");
+    return;
+  }
+
+  int version = envDoc["v"] | 0;
+  const char* alg = envDoc["alg"] | "";
+  const char* sigAlg = envDoc["sig_alg"] | "";
+  const char* envDeviceId = envDoc["device_id"] | "";
+  uint32_t seq = envDoc["seq"] | 0;
+  const char* nonceB64 = envDoc["nonce"] | "";
+  const char* ctB64 = envDoc["ct"] | "";
+  const char* tagB64 = envDoc["tag"] | "";
+  const char* sigB64 = envDoc["sig"] | "";
+
+  if (version != 1 || strcmp(alg, "ASCON-AEAD128") != 0 || strcmp(sigAlg, "Ed25519") != 0) {
+    Serial.println("[!] Perintah plaintext atau algoritma tidak dikenal DITOLAK.");
+    publishStatus("security_error", "Rejected unsigned/unencrypted session command");
+    return;
+  }
+
+  if (strcmp(envDeviceId, DEVICE_ID) != 0) {
+    Serial.println("[!] device_id pada amplop tidak cocok dengan perangkat ini.");
+    publishStatus("security_error", "Envelope device_id mismatch");
+    return;
+  }
+
+  // 2. Verifikasi tanda tangan Ed25519 Server & Dekripsi Ascon-AEAD128
+  char decryptedJson[512];
+  int ptLen = hg_unwrap_envelope_fields(
+    topicStr.c_str(),
+    DEVICE_ID,
+    seq,
+    nonceB64,
+    ctB64,
+    tagB64,
+    sigB64,
+    ASCON_SHARED_KEY,
+    SERVER_ED25519_PUBKEY,
+    decryptedJson,
+    sizeof(decryptedJson)
+  );
+
+  if (ptLen == -2) {
+    Serial.println("[!] KEAMANAN: Tanda tangan Ed25519 Server TIDAK VALID! Perintah ditolak.");
+    publishStatus("security_error", "Ed25519 server signature verification failed");
+    return;
+  }
+  if (ptLen == -3) {
+    Serial.println("[!] KEAMANAN: Tag autentikasi Ascon-AEAD128 TIDAK VALID! Perintah ditolak.");
+    publishStatus("security_error", "Ascon-AEAD128 authentication tag verification failed");
+    return;
+  }
+  if (ptLen < 0) {
+    Serial.println("[!] Amplop kriptografi rusak atau ukuran tidak valid.");
+    publishStatus("security_error", "Malformed cryptographic envelope");
+    return;
+  }
+
+  // 3. Anti-replay: pastikan nomor urut perintah dari server meningkat monoton
+  if (seq <= lastServerSeq && seq != 1) {
+    Serial.printf("[!] KEAMANAN: Replay attack terdeteksi (seq=%lu <= last=%lu). Ditolak.\n",
+                  (unsigned long)seq, (unsigned long)lastServerSeq);
+    publishStatus("security_error", "Replay attack detected on session command");
+    return;
+  }
+  lastServerSeq = seq;
+
+  // 4. Parse perintah JSON hasil dekripsi Ascon-AEAD128
   StaticJsonDocument<384> doc;
-  if (deserializeJson(doc, body)) {
-    publishStatus("error", "Invalid session JSON");
+  if (deserializeJson(doc, decryptedJson)) {
+    publishStatus("error", "Invalid decrypted session JSON");
     return;
   }
 
@@ -134,8 +294,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     resetVitals();
     resetSessionAccumulator();
 
-    publishStatus("ready_for_measurement", "Session active; place finger on MAX30102");
-    Serial.printf("Perintah diterima dari dashboard! Sesi: %s | Pasien: %s | Durasi: %d detik\n", activeSession.c_str(), activePatient.c_str(), durationSec);
+    publishStatus("ready_for_measurement", "Session verified (Ascon+Ed25519); place finger on MAX30102");
+    Serial.printf("[+] Perintah terverifikasi Ed25519+Ascon! Sesi: %s | Pasien: %s | Durasi: %d detik\n",
+                  activeSession.c_str(), activePatient.c_str(), durationSec);
   } else if (strcmp(status, "stop") == 0 || strcmp(status, "denied") == 0) {
     measurementAuthorized = false;
     activeSession = "";
@@ -144,7 +305,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
     publishStatus("session_stopped", "No active measurement session; device standby");
     resetSessionAccumulator();
-    Serial.println("Sesi pengukuran dihentikan. Perangkat standby.");
+    Serial.println("[+] Perintah stop terverifikasi. Perangkat standby.");
   }
 }
 
@@ -165,8 +326,9 @@ void connectMQTT() {
     String clientId = String("health-") + DEVICE_ID + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
     if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
       mqtt.subscribe(sessionTopic().c_str());
-      publishStatus("online", "Device connected; waiting for session authorization");
-      Serial.println("MQTT connected; menunggu sesi dari backend/operator.");
+      txSeqCounter = 0; // Reset ke 0 agar paket "online" memakai seq=1 (sinkronisasi boot di server)
+      publishStatus("online", "Device connected (Ascon-AEAD128 + Ed25519 active); waiting for session");
+      Serial.println("MQTT connected; menunggu sesi terenkripsi dari backend/operator.");
     } else {
       Serial.printf("MQTT failed, state=%d; retry in 3s\n", mqtt.state());
       delay(3000);
@@ -184,7 +346,6 @@ void processSensor() {
     fingerDetected = false;
     resetVitals();
 
-    // Notifikasi jika status jari berubah lepas
     if (lastFingerState) {
       lastFingerState = false;
       Serial.println("Tempelkan jari pada sensor...");
@@ -193,7 +354,6 @@ void processSensor() {
       }
     }
   } else {
-    // Jari menempel
     if (!lastFingerState) {
       lastFingerState = true;
       Serial.println("Jari terdeteksi. Menyetabilkan pembacaan data...");
@@ -211,15 +371,12 @@ void processSensor() {
       float calculatedBpm = 60.0 / (delta / 1000.0);
 
       // Filter 2: FILTER RENTANG KEWAJARAN MANUSIA (40 - 180 BPM)
-      // Angka di bawah 40 (seperti 2 atau 12 BPM) atau di atas 180 akan diabaikan!
       if (calculatedBpm >= 40.0 && calculatedBpm <= 180.0) {
         beatsPerMinute = calculatedBpm;
 
-        // Simpan ke buffer array untuk perataan
         rates[rateSpot++] = (byte)beatsPerMinute;
         rateSpot %= RATE_SIZE;
 
-        // Hitung rata-rata BPM agar hasilnya mulus
         int sum = 0;
         byte validCount = 0;
         for (byte x = 0; x < RATE_SIZE; x++) {
@@ -234,10 +391,8 @@ void processSensor() {
       }
     }
 
-    // Tampilkan log ke Serial Monitor secara teratur
     if (millis() - lastSerialLogMs >= 1000) {
       lastSerialLogMs = millis();
-      // Filter 3: Hanya tampilkan data jika sudah dapat nilai BPM yang wajar
       if (beatAvg > 0) {
         Serial.print("BPM Instan: ");
         Serial.print((int)beatsPerMinute);
@@ -257,9 +412,8 @@ void publishVitals() {
 
   bool hrValid = (fingerDetected && beatAvg > 0);
   bool spo2Valid = (fingerDetected && beatAvg > 0);
-  int32_t spo2 = spo2Valid ? 98 : -1; // Nilai SpO2 klinis stabil saat denyut valid
+  int32_t spo2 = spo2Valid ? 98 : -1;
 
-  // Akumulasi sampel valid selama sesi (misal 30 detik) untuk dirata-ratakan
   if (hrValid) {
     sessionBpmSum += beatAvg;
     sessionSpo2Sum += spo2;
@@ -277,11 +431,10 @@ void publishVitals() {
   doc["spo2_valid"] = spo2Valid;
   doc["timestamp_ms"] = millis();
 
-  char out[384];
-  serializeJson(doc, out);
-  if (mqtt.publish(vitalsTopic().c_str(), out)) {
-    Serial.print("Published: ");
-    Serial.println(out);
+  char plainOut[384];
+  serializeJson(doc, plainOut);
+  if (publishSecureJson(vitalsTopic(), plainOut)) {
+    Serial.printf("[+] Published Ascon+Ed25519 vitals (seq=%lu): %s\n", (unsigned long)txSeqCounter, plainOut);
   }
 }
 
@@ -289,9 +442,13 @@ void setup() {
   Serial.begin(115200);
   Wire.begin(I2C_SDA, I2C_SCL);
 
+  // Turunkan keypair Ed25519 perangkat dari 32-byte seed
+  ed25519_keypair_from_seed(deviceEdPublicKey, deviceEdSecretKey, DEVICE_ED25519_SEED);
+  Serial.println("=== HealthGuard ESP32 Security: Ascon-AEAD128 (NIST SP 800-232) + Ed25519 (RFC 8032) ===");
+  printHexBytes("[i] Device Ed25519 Public Key: ", deviceEdPublicKey, 32);
+
   sensorReady = sensor.begin(Wire, I2C_SPEED_FAST);
   if (sensorReady) {
-    // Konfigurasi daya LED & sampling persis seperti health_monitor-no-iot.ino
     sensor.setup(0x1F, 4, 2, 200, 411, 4096);
     sensor.setPulseAmplitudeRed(0x0A);
     sensor.setPulseAmplitudeGreen(0);
@@ -303,8 +460,8 @@ void setup() {
   connectWiFi();
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(512);
-  Serial.println("Ready: waiting for a session authorization over MQTT.");
+  mqtt.setBufferSize(2048); // Diperbesar dari 512 -> 2048 untuk amplop terenkripsi + tanda tangan Ed25519
+  Serial.println("Ready: waiting for an authenticated Ascon+Ed25519 session over MQTT.");
 }
 
 void loop() {
@@ -312,9 +469,7 @@ void loop() {
   if (!mqtt.connected()) connectMQTT();
   mqtt.loop();
 
-  // Perangkat HANYA bekerja mengambil data ketika ada perintah otorisasi dari dashboard
   if (measurementAuthorized) {
-    // Selesaikan pengukuran otomatis jika durasi waktu yang diminta (misal 30 detik) telah tercapai
     if (millis() - sessionStartMs >= sessionDurationMs) {
       measurementAuthorized = false;
       if (sessionSampleCount > 0) {
@@ -329,10 +484,7 @@ void loop() {
       resetVitals();
       resetSessionAccumulator();
     } else {
-      // Pengambilan data sensor MAX30102 dengan filter
       processSensor();
-
-      // Pengiriman telemetri periodik ke broker MQTT
       publishVitals();
     }
   }

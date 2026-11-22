@@ -1,543 +1,1087 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IoT Health Monitor — ESP32 + MAX30102 Dashboard</title>
-  <!-- Chart.js untuk grafik real-time -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <!-- Font Awesome Icons -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <title>HealthGuard · Pemantauan Telemetri IoT</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/fontsource/css/miranda-sans@latest/400.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/fontsource/css/miranda-sans@latest/500.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/fontsource/css/miranda-sans@latest/600.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/fontsource/css/miranda-sans@latest/700.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- ==================== View Login ==================== -->
-  <div id="login-view" class="login-wrapper">
-    <div class="login-box">
-      <div class="login-header">
-        <div class="brand-icon glow"><i class="fa-solid fa-heart-pulse"></i></div>
-        <h2>HealthGuard IoT</h2>
-        <p>Sistem Pemantauan Vital Pasien & Telemetri Medis</p>
+  <a href="#main-content" class="skip-link">Lewati ke konten utama</a>
+
+  <!-- ==================== 1. Operator Login View ==================== -->
+  <section id="login-view" class="login-screen" aria-labelledby="login-heading">
+    <div class="login-card">
+      <div class="login-brand">
+        <span class="brand-glyph" aria-hidden="true">HG</span>
+        <h1 id="login-heading" class="login-title">HealthGuard</h1>
       </div>
 
-      <div id="login-alert" class="alert-box alert-error" style="display: none;"></div>
+      <div id="login-alert" class="alert-box alert-error" role="alert" hidden></div>
 
-      <form id="login-form" class="login-form">
-        <div class="form-group">
-          <label for="login-username"><i class="fa-solid fa-user"></i> Username</label>
-          <div class="input-icon-group">
-            <i class="fa-solid fa-circle-user field-icon"></i>
-            <input type="text" id="login-username" placeholder="Masukkan username" required autocomplete="username">
-          </div>
+      <form id="login-form" class="form-stack" novalidate>
+        <div class="field">
+          <label for="login-username" class="field-label">Username</label>
+          <input
+            type="text"
+            id="login-username"
+            class="field-input"
+            placeholder="Masukkan username"
+            required
+            autocomplete="username"
+          >
         </div>
 
-        <div class="form-group">
-          <label for="login-password"><i class="fa-solid fa-lock"></i> Kata Sandi</label>
-          <div class="input-icon-group">
-            <i class="fa-solid fa-key field-icon"></i>
-            <input type="password" id="login-password" placeholder="Masukkan kata sandi" required autocomplete="current-password">
-            <button type="button" class="btn-eye" id="btn-toggle-pw" title="Lihat/Sembunyikan kata sandi">
-              <i class="fa-solid fa-eye" id="eye-icon"></i>
+        <div class="field">
+          <label for="login-password" class="field-label">Kata sandi</label>
+          <div class="password-group">
+            <input
+              type="password"
+              id="login-password"
+              class="field-input"
+              placeholder="Masukkan kata sandi"
+              required
+              autocomplete="current-password"
+            >
+            <button
+              type="button"
+              class="btn btn-secondary btn-pw"
+              id="btn-toggle-pw"
+              aria-label="Tampilkan kata sandi"
+              aria-pressed="false"
+            >
+              <span id="eye-label">Tampilkan</span>
             </button>
           </div>
         </div>
 
         <button type="submit" class="btn btn-primary btn-block" id="btn-login-submit">
-          <i class="fa-solid fa-right-to-bracket"></i> Masuk ke Dashboard
+          <span id="login-btn-text">Masuk ke dashboard</span>
         </button>
       </form>
+    </div>
+  </section>
 
-      <div class="login-footer">
-        <div class="cred-hint">
-          <i class="fa-solid fa-shield-halved"></i>
-          <span>Akun Bawaan: <strong>admin</strong> &bull; Sandi: <strong>admin123</strong></span>
+  <!-- ==================== 2. Admin Shell (Sidebar + Header + Views) ==================== -->
+  <div id="dashboard-view" class="app-shell" hidden>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Collapsible Left Navigation Sidebar -->
+    <aside id="app-sidebar" class="sidebar" aria-label="Menu navigasi utama">
+      <div class="sidebar-brand">
+        <span class="brand-glyph" aria-hidden="true">HG</span>
+        <div class="brand-copy">
+          <span class="brand-name">HealthGuard</span>
+          <span class="brand-meta">IoT Telemetry</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm sidebar-close-btn"
+          id="btn-close-sidebar"
+          aria-label="Tutup menu navigasi"
+        >
+          Tutup
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Halaman aplikasi">
+        <p class="nav-group-label">Operasional</p>
+        <ul class="nav-list">
+          <li>
+            <button type="button" class="nav-item active" data-view="monitor" aria-current="page">
+              <span class="nav-dot" aria-hidden="true"></span>
+              <span>Pemantauan</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-view="history">
+              <span class="nav-dot" aria-hidden="true"></span>
+              <span>Riwayat Pemeriksaan</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-view="patients">
+              <span class="nav-dot" aria-hidden="true"></span>
+              <span>Daftar Pasien</span>
+            </button>
+          </li>
+        </ul>
+
+        <div id="nav-admin-group" hidden>
+          <p class="nav-group-label">Administrasi</p>
+          <ul class="nav-list">
+            <li>
+              <button type="button" class="nav-item" data-view="users">
+                <span class="nav-dot" aria-hidden="true"></span>
+                <span>Pengguna</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer" role="region" aria-label="Status perangkat keras">
+        <div class="hw-row" aria-live="polite">
+          <span class="hw-label">Broker MQTT</span>
+          <span class="hw-val">
+            <span class="status-dot dot-muted" id="mqtt-dot" aria-hidden="true"></span>
+            <span id="mqtt-text">Menghubungkan</span>
+          </span>
+        </div>
+        <div class="hw-row" aria-live="polite">
+          <span class="hw-label">Perangkat ESP32</span>
+          <span class="hw-val">
+            <span class="status-dot dot-muted" id="device-dot" aria-hidden="true"></span>
+            <span id="device-text">Standby</span>
+          </span>
         </div>
       </div>
+    </aside>
+
+    <!-- Main Column: Top Bar + Page Views -->
+    <div class="app-main">
+      <header class="topbar" role="banner">
+        <div class="topbar-left">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm sidebar-toggle-btn"
+            id="btn-sidebar-toggle"
+            aria-expanded="false"
+            aria-controls="app-sidebar"
+          >
+            Menu
+          </button>
+
+          <nav class="breadcrumb" aria-label="Lokasi halaman">
+            <span class="crumb-root">HealthGuard</span>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span class="crumb-current" id="breadcrumb-current">Pemantauan</span>
+            <span class="crumb-sep" id="breadcrumb-sub-sep" aria-hidden="true" hidden>/</span>
+            <span class="crumb-sub" id="breadcrumb-sub" hidden></span>
+          </nav>
+        </div>
+
+        <!-- Top-Right Settings & Account Menu -->
+        <div class="topbar-right">
+          <div class="account-menu-wrap" id="account-menu-wrap">
+            <button
+              type="button"
+              class="account-trigger"
+              id="btn-account-menu"
+              aria-haspopup="true"
+              aria-expanded="false"
+              aria-controls="account-dropdown"
+            >
+              <span class="avatar-initials" id="nav-user-initials" aria-hidden="true">OP</span>
+              <span class="account-trigger-text">
+                <span class="account-name" id="nav-user-name">Operator</span>
+                <span class="account-role" id="nav-user-role">operator</span>
+              </span>
+              <span class="caret" aria-hidden="true">&#9662;</span>
+            </button>
+
+            <div class="account-dropdown" id="account-dropdown" role="menu" hidden>
+              <div class="dropdown-header">
+                <strong id="dropdown-user-fullname">Operator</strong>
+                <span class="muted-note" id="dropdown-user-meta">@operator</span>
+              </div>
+
+              <div class="dropdown-section">
+                <label class="dropdown-switch-row" for="simulator-toggle">
+                  <span>Simulator ESP32</span>
+                  <input type="checkbox" id="simulator-toggle" class="toggle-input">
+                  <span class="toggle-track" aria-hidden="true"></span>
+                </label>
+
+                <button type="button" class="dropdown-action" id="btn-theme-toggle" role="menuitem">
+                  <span>Tampilan</span>
+                  <span class="dropdown-hint" id="theme-toggle-text">Mode terang</span>
+                </button>
+              </div>
+
+              <div class="dropdown-section" id="dropdown-admin-section" hidden>
+                <button type="button" class="dropdown-action" id="btn-menu-users" role="menuitem">
+                  <span>Kelola pengguna</span>
+                </button>
+              </div>
+
+              <div class="dropdown-section">
+                <button type="button" class="dropdown-action dropdown-danger" id="btn-logout" role="menuitem">
+                  <span id="logout-label">Keluar</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="content-area">
+
+        <!-- ==================== VIEW 1: PEMANTAUAN (MONITORING) ==================== -->
+        <section id="view-monitor" class="page-view" aria-labelledby="monitor-heading">
+          <div class="page-head">
+            <div>
+              <h1 id="monitor-heading" class="page-title">Pemantauan Sesi Perangkat</h1>
+              <p class="page-desc" id="esp32-detail-msg">Pilih pasien dan durasi untuk memulai pengambilan sampel dari perangkat ESP32.</p>
+            </div>
+            <div class="page-head-status">
+              <span class="status-pill" id="session-status-pill">
+                <span class="status-dot dot-muted" id="session-state-marker" aria-hidden="true"></span>
+                <span id="session-badge">Standby</span>
+              </span>
+              <span class="countdown-chip tabular" id="session-countdown">Siap</span>
+            </div>
+          </div>
+
+          <div id="session-action-alert" class="alert-box alert-error" role="alert" hidden></div>
+
+          <!-- Horizontal Session Control Panel -->
+          <div class="panel session-bar">
+            <div class="session-controls-grid">
+              <div class="field">
+                <label for="patient-select" class="field-label">Pasien</label>
+                <select id="patient-select" class="field-input">
+                  <option value="patient001">Pasien Demo 001 (patient001)</option>
+                  <option value="patient002">Pasien Demo 002 (patient002)</option>
+                  <optgroup label="Tindakan">
+                    <option value="__add_new__">+ Tambah pasien baru...</option>
+                  </optgroup>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="session-duration-select" class="field-label">Durasi sesi</label>
+                <select id="session-duration-select" class="field-input">
+                  <option value="15">15 detik (uji cepat)</option>
+                  <option value="30" selected>30 detik (standar)</option>
+                  <option value="60">60 detik (observasi panjang)</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="device-id-input" class="field-label">ID perangkat</label>
+                <input type="text" id="device-id-input" class="field-input mono" value="device01" placeholder="device01">
+              </div>
+
+              <div class="session-btn-group">
+                <button type="button" id="btn-start-session" class="btn btn-primary">
+                  <span id="btn-start-label">Mulai sesi (30s)</span>
+                </button>
+                <button type="button" id="btn-stop-session" class="btn btn-secondary" disabled>
+                  Hentikan
+                </button>
+              </div>
+            </div>
+
+            <div class="session-progress-row" id="session-progress-wrapper">
+              <div class="progress-meta tabular">
+                <span>Sesi: <code id="current-session-id">belum-aktif</code></span>
+                <span>Subjek: <strong id="current-patient-name">Belum dipilih</strong></span>
+                <span>Progres: <strong id="session-progress-percent">0%</strong></span>
+              </div>
+              <div
+                class="progress-track"
+                role="progressbar"
+                aria-label="Kemajuan durasi sesi"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="0"
+                id="paper-progressbar"
+              >
+                <div class="progress-fill" id="session-progress-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Balanced Workspace Split: Signal Chart + Understated Readout Summary -->
+          <div class="monitor-layout">
+            <!-- Left: Live Telemetry Chart -->
+            <div class="panel chart-panel">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">Aliran Sinyal Telemetri</h2>
+                  <p class="panel-sub">30 sampel terakhir selama sesi berjalan</p>
+                </div>
+                <div class="panel-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-pause-strip" aria-pressed="false">
+                    Jeda
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-chart">
+                    Bersihkan
+                  </button>
+                </div>
+              </div>
+
+              <div class="chart-legend">
+                <span class="legend-tag"><span class="legend-line line-hr" aria-hidden="true"></span> Denyut nadi (BPM, sumbu kiri)</span>
+                <span class="legend-tag"><span class="legend-line line-spo2" aria-hidden="true"></span> Saturasi oksigen (SpO2 %, sumbu kanan)</span>
+              </div>
+
+              <div class="chart-frame">
+                <div class="axis-col axis-left mono tabular" aria-hidden="true">
+                  <span>180</span>
+                  <span>140</span>
+                  <span>100</span>
+                  <span>60</span>
+                  <span>40</span>
+                </div>
+                <div class="canvas-stage">
+                  <canvas
+                    id="vitalsChart"
+                    width="760"
+                    height="270"
+                    aria-label="Grafik garis aliran sinyal denyut nadi dan saturasi oksigen"
+                  ></canvas>
+                </div>
+                <div class="axis-col axis-right mono tabular" aria-hidden="true">
+                  <span>100%</span>
+                  <span>95%</span>
+                  <span>90%</span>
+                  <span>85%</span>
+                  <span>75%</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Calm, Proportional Readout & Sensor Summary -->
+            <div class="monitor-side">
+              <div class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2 class="panel-title">Pembacaan Sesi</h2>
+                    <p class="panel-sub" id="readout-mode-subtitle">Menunggu sampel masuk</p>
+                  </div>
+                </div>
+
+                <dl class="readout-list tabular">
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Denyut nadi</span>
+                      <span class="readout-hint" id="hr-status-label">Rentang normal 60 s.d. 100 BPM</span>
+                    </dt>
+                    <dd class="readout-val-group">
+                      <span class="readout-num" id="hr-value">--</span>
+                      <span class="readout-unit">BPM</span>
+                      <span class="inline-state" id="hr-valid-badge">Standby</span>
+                    </dd>
+                  </div>
+
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Saturasi oksigen</span>
+                      <span class="readout-hint" id="spo2-status-label">Rentang optimal 95% s.d. 100%</span>
+                    </dt>
+                    <dd class="readout-val-group">
+                      <span class="readout-num" id="spo2-value">--</span>
+                      <span class="readout-unit">%</span>
+                      <span class="inline-state" id="spo2-valid-badge">Standby</span>
+                    </dd>
+                  </div>
+
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Ringkasan nadi sesi</span>
+                      <span class="readout-hint">Min / Rata-rata / Maks</span>
+                    </dt>
+                    <dd class="readout-compact mono">
+                      <span id="hr-min">--</span> / <strong id="hr-avg">--</strong> / <span id="hr-max">--</span>
+                    </dd>
+                  </div>
+
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Ringkasan oksigen sesi</span>
+                      <span class="readout-hint">Min / Rata-rata / Maks</span>
+                    </dt>
+                    <dd class="readout-compact mono">
+                      <span id="spo2-min">--</span> / <strong id="spo2-avg">--</strong> / <span id="spo2-max">--</span>
+                    </dd>
+                  </div>
+
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Kontak sensor optik</span>
+                      <span class="readout-hint" id="finger-status-desc">Sensor MAX30102 (ambang IR &ge; 20000)</span>
+                    </dt>
+                    <dd class="readout-compact">
+                      <span class="status-dot dot-muted" id="finger-marker" aria-hidden="true"></span>
+                      <span id="finger-tag">Tanpa kontak</span>
+                    </dd>
+                  </div>
+
+                  <div class="readout-row">
+                    <dt>
+                      <span class="readout-label">Paket terakhir</span>
+                    </dt>
+                    <dd class="readout-compact mono" id="last-packet-time">Belum ada</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <!-- Compact Last Session Summary -->
+              <div class="panel" aria-live="polite">
+                <div class="panel-header">
+                  <h2 class="panel-title">Hasil Sesi Terakhir</h2>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-reopen-receipt" hidden>
+                    Lihat detail
+                  </button>
+                </div>
+
+                <p class="empty-copy" id="inline-receipt-empty">
+                  Belum ada sesi selesai pada ruang kerja ini. Hasil rata-rata akan tampil otomatis setelah sesi berakhir.
+                </p>
+
+                <div id="inline-receipt-slip" class="last-result-body" hidden>
+                  <div class="result-line">
+                    <span class="muted-note">Evaluasi</span>
+                    <strong id="inline-slip-diagnosis">-</strong>
+                  </div>
+                  <div class="result-line tabular">
+                    <span class="muted-note">Rata-rata</span>
+                    <strong><span id="inline-slip-hr">--</span> &middot; <span id="inline-slip-spo2">--</span></strong>
+                  </div>
+                  <div class="result-line tabular">
+                    <span class="muted-note">Pasien &amp; sampel</span>
+                    <span id="inline-slip-meta">-</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: RIWAYAT PEMERIKSAAN (PER USER/PATIENT) ==================== -->
+        <section id="view-history" class="page-view" aria-labelledby="history-heading" hidden>
+          <div class="page-head">
+            <div>
+              <h1 id="history-heading" class="page-title">Riwayat Pemeriksaan per Pasien</h1>
+              <p class="page-desc">Pilih salah satu pasien terlebih dahulu untuk menampilkan riwayat rata-rata sesi dan log telemetrinya.</p>
+            </div>
+          </div>
+
+          <div class="history-master-detail">
+            <!-- Left Panel: Patient Directory -->
+            <div class="panel history-user-list-panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Pilih Pasien</h2>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-patient-list">
+                  Muat ulang
+                </button>
+              </div>
+
+              <div class="field">
+                <label for="history-patient-search" class="sr-only">Cari pasien</label>
+                <input
+                  type="search"
+                  id="history-patient-search"
+                  class="field-input"
+                  placeholder="Cari nama atau ID pasien..."
+                >
+              </div>
+
+              <ul id="history-patient-list" class="patient-picker-list" aria-label="Daftar pasien">
+                <li class="list-state-item">Memuat daftar pasien...</li>
+              </ul>
+            </div>
+
+            <!-- Right Panel: Selected Patient History (Hidden until a patient is clicked) -->
+            <div class="panel history-detail-panel">
+              <!-- Prompt state when no user/patient selected -->
+              <div id="history-empty-prompt" class="history-prompt-state">
+                <h2 class="prompt-title">Belum ada pasien dipilih</h2>
+                <p class="prompt-desc">Klik salah satu nama pasien pada panel di sebelah kiri untuk membuka riwayat sesi pengukuran dan mengekspor data CSV miliknya.</p>
+              </div>
+
+              <!-- Populated when a patient IS selected -->
+              <div id="history-selected-content" class="history-content-wrap" hidden>
+                <div class="history-detail-head">
+                  <div>
+                    <h2 class="panel-title" id="selected-patient-title">-</h2>
+                    <p class="panel-sub" id="selected-patient-meta">-</p>
+                  </div>
+
+                  <div class="panel-actions">
+                    <span id="csv-feedback" class="inline-feedback" aria-live="polite"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-history">
+                      Muat ulang
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-export-csv">
+                      Unduh CSV
+                    </button>
+                  </div>
+                </div>
+
+                <div class="tabs-bar" role="tablist" aria-label="Jenis riwayat pasien">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-btn-sessions"
+                    class="tab-btn active"
+                    aria-selected="true"
+                    aria-controls="view-sessions-table"
+                    tabindex="0"
+                  >
+                    Riwayat Sesi
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-btn-raw"
+                    class="tab-btn"
+                    aria-selected="false"
+                    aria-controls="view-raw-table"
+                    tabindex="-1"
+                  >
+                    Log Telemetri Mentah
+                  </button>
+                </div>
+
+                <!-- Tab 1: Sessions for selected patient -->
+                <div id="view-sessions-table" role="tabpanel" aria-labelledby="tab-btn-sessions" class="table-wrap">
+                  <table class="data-table tabular" id="sessions-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Waktu selesai</th>
+                        <th scope="col">Evaluasi</th>
+                        <th scope="col">Rata-rata nadi</th>
+                        <th scope="col">Rentang nadi</th>
+                        <th scope="col">Rata-rata SpO2</th>
+                        <th scope="col">Durasi &amp; sampel</th>
+                        <th scope="col">Tindakan</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sessions-history-tbody">
+                      <tr>
+                        <td colspan="7" class="table-state-cell">Pilih pasien untuk memuat riwayat sesi.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <!-- Tab 2: Raw measurements for selected patient -->
+                <div id="view-raw-table" role="tabpanel" aria-labelledby="tab-btn-raw" class="table-wrap" hidden>
+                  <table class="data-table tabular" id="history-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Waktu paket</th>
+                        <th scope="col">Status sinyal</th>
+                        <th scope="col">Denyut nadi</th>
+                        <th scope="col">Saturasi SpO2</th>
+                        <th scope="col">Kontak jari</th>
+                        <th scope="col">ID sesi</th>
+                      </tr>
+                    </thead>
+                    <tbody id="history-tbody">
+                      <tr>
+                        <td colspan="6" class="table-state-cell">Pilih pasien untuk memuat log telemetri mentah.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: DAFTAR PASIEN ==================== -->
+        <section id="view-patients" class="page-view" aria-labelledby="patients-heading" hidden>
+          <div class="page-head">
+            <div>
+              <h1 id="patients-heading" class="page-title">Daftar Pasien</h1>
+              <p class="page-desc">Kelola data diri pasien yang terdaftar untuk sesi pemantauan dan riwayat pemeriksaan.</p>
+            </div>
+            <div class="page-head-status">
+              <button
+                type="button"
+                class="btn btn-primary"
+                id="btn-toggle-patient-form"
+                aria-expanded="false"
+                aria-controls="patient-create-drawer"
+              >
+                <span id="toggle-patient-form-label">+ Tambah pasien</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="patient-form-alert" class="alert-box" role="alert" hidden></div>
+
+          <!-- Collapsible Dropdown Form Sheet (KTP Identity Data) -->
+          <div id="patient-create-drawer" class="panel form-dropdown-sheet" hidden>
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title" id="patient-form-title">Formulir Data Diri Pasien</h2>
+                <p class="panel-sub" id="patient-form-subtitle">Lengkapi identitas pasien sesuai KTP. Kolom bertanda * wajib diisi.</p>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-close-patient-form">
+                Tutup
+              </button>
+            </div>
+
+            <form id="form-create-patient" class="ktp-form" novalidate>
+              <div class="form-section-block">
+                <h3 class="form-section-title">Identitas Pribadi</h3>
+                <div class="ktp-grid">
+                  <div class="field span-2">
+                    <label for="new-patient-name" class="field-label">Nama lengkap *</label>
+                    <input type="text" id="new-patient-name" class="field-input" placeholder="Sesuai KTP" required autocomplete="off">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-nik" class="field-label">NIK (16 digit)</label>
+                    <input type="text" id="new-patient-nik" class="field-input mono" inputmode="numeric" maxlength="20" placeholder="3201xxxxxxxxxxxx" autocomplete="off">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-id" class="field-label">ID pasien (opsional, otomatis jika kosong)</label>
+                    <input type="text" id="new-patient-id" class="field-input mono" placeholder="misal: patient003" autocomplete="off">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-birthplace" class="field-label">Tempat lahir</label>
+                    <input type="text" id="new-patient-birthplace" class="field-input" placeholder="misal: Bandung" autocomplete="off">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-birthdate" class="field-label">Tanggal lahir</label>
+                    <input type="date" id="new-patient-birthdate" class="field-input tabular">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-gender" class="field-label">Jenis kelamin</label>
+                    <select id="new-patient-gender" class="field-input">
+                      <option value="">Pilih jenis kelamin</option>
+                      <option value="Laki-laki">Laki-laki</option>
+                      <option value="Perempuan">Perempuan</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-blood" class="field-label">Golongan darah</label>
+                    <select id="new-patient-blood" class="field-input">
+                      <option value="">Tidak diketahui</option>
+                      <option value="A">A</option>
+                      <option value="B">B</option>
+                      <option value="AB">AB</option>
+                      <option value="O">O</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-religion" class="field-label">Agama</label>
+                    <select id="new-patient-religion" class="field-input">
+                      <option value="">Pilih agama (opsional)</option>
+                      <option value="Islam">Islam</option>
+                      <option value="Kristen">Kristen</option>
+                      <option value="Katolik">Katolik</option>
+                      <option value="Hindu">Hindu</option>
+                      <option value="Buddha">Buddha</option>
+                      <option value="Konghucu">Konghucu</option>
+                      <option value="Lainnya">Lainnya</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-marital" class="field-label">Status perkawinan</label>
+                    <select id="new-patient-marital" class="field-input">
+                      <option value="">Pilih status (opsional)</option>
+                      <option value="Belum Kawin">Belum Kawin</option>
+                      <option value="Kawin">Kawin</option>
+                      <option value="Cerai Hidup">Cerai Hidup</option>
+                      <option value="Cerai Mati">Cerai Mati</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-occupation" class="field-label">Pekerjaan</label>
+                    <input type="text" id="new-patient-occupation" class="field-input" placeholder="misal: Karyawan Swasta" autocomplete="off">
+                  </div>
+
+                  <div class="field">
+                    <label for="new-patient-phone" class="field-label">Nomor telepon</label>
+                    <input type="tel" id="new-patient-phone" class="field-input mono" placeholder="08xxxxxxxxxx" autocomplete="off">
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-section-block">
+                <h3 class="form-section-title">Alamat Domisili (Sesuai KTP)</h3>
+                <div class="ktp-grid">
+                  <div class="field span-full">
+                    <label for="new-patient-address" class="field-label">Alamat lengkap (Jalan / RT / RW)</label>
+                    <textarea id="new-patient-address" class="field-input field-textarea" rows="2" placeholder="Nama jalan, nomor rumah, RT/RW"></textarea>
+                  </div>
+
+                  <div class="field span-2">
+                    <label for="new-patient-village" class="field-label">Kelurahan / Desa &amp; Kecamatan</label>
+                    <input type="text" id="new-patient-village" class="field-input" placeholder="misal: Kel. Sukajadi, Kec. Sukajadi" autocomplete="off">
+                  </div>
+
+                  <div class="field span-2">
+                    <label for="new-patient-city" class="field-label">Kabupaten / Kota &amp; Provinsi</label>
+                    <input type="text" id="new-patient-city" class="field-input" placeholder="misal: Kota Bandung, Jawa Barat" autocomplete="off">
+                  </div>
+                </div>
+              </div>
+
+              <div class="ktp-form-actions">
+                <button type="button" class="btn btn-secondary" id="btn-cancel-patient-form">
+                  Batal
+                </button>
+                <button type="submit" class="btn btn-primary" id="btn-save-patient">
+                  Simpan data pasien
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Pasien Terdaftar</h2>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-patients">
+                Muat ulang
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table tabular" id="patients-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Nama &amp; ID</th>
+                    <th scope="col">Tempat, tgl lahir</th>
+                    <th scope="col">Jenis kelamin</th>
+                    <th scope="col">Alamat</th>
+                    <th scope="col">Sesi</th>
+                    <th scope="col">Tindakan</th>
+                  </tr>
+                </thead>
+                <tbody id="patients-tbody">
+                  <tr>
+                    <td colspan="6" class="table-state-cell">Memuat daftar pasien...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: KELOLA PENGGUNA (ADMIN ONLY) ==================== -->
+        <section id="view-users" class="page-view" aria-labelledby="users-heading" hidden>
+          <div class="page-head">
+            <div>
+              <h1 id="users-heading" class="page-title">Pengelolaan Pengguna</h1>
+              <p class="page-desc">Tambah atau hapus akun operator dan administrator yang dapat masuk ke dashboard.</p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Tambah Akun Baru</h2>
+            </div>
+
+            <div id="admin-user-alert" class="alert-box" role="alert" hidden></div>
+
+            <form id="form-create-user" class="inline-form-grid four-col" novalidate>
+              <div class="field">
+                <label for="new-username" class="field-label">Username</label>
+                <input type="text" id="new-username" class="field-input mono" placeholder="misal: operator_01" required autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="new-fullname" class="field-label">Nama lengkap</label>
+                <input type="text" id="new-fullname" class="field-input" placeholder="Masukkan nama lengkap" required autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="new-password" class="field-label">Kata sandi (min. 6 karakter)</label>
+                <input type="password" id="new-password" class="field-input" placeholder="Masukkan kata sandi" required autocomplete="new-password">
+              </div>
+
+              <div class="field">
+                <label for="new-role" class="field-label">Peran</label>
+                <select id="new-role" class="field-input">
+                  <option value="operator">Operator</option>
+                  <option value="admin">Administrator</option>
+                </select>
+              </div>
+
+              <div class="inline-form-submit span-all">
+                <button type="submit" class="btn btn-primary" id="btn-save-user">
+                  Simpan pengguna baru
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Akun Terdaftar</h2>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-users">
+                Muat ulang
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table tabular" id="users-table">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Username</th>
+                    <th scope="col">Nama lengkap</th>
+                    <th scope="col">Peran</th>
+                    <th scope="col">Dibuat pada</th>
+                    <th scope="col">Tindakan</th>
+                  </tr>
+                </thead>
+                <tbody id="users-tbody">
+                  <tr>
+                    <td colspan="6" class="table-state-cell">Memuat daftar akun pengguna...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+      </main>
+
+      <footer class="app-footer" role="contentinfo">
+        <span>HealthGuard IoT</span>
+        <span>Purwarupa pemantauan telemetri edukasi; bukan pengganti diagnosis medis resmi.</span>
+      </footer>
     </div>
   </div>
 
-  <!-- ==================== View Dashboard ==================== -->
-  <div class="app-container" id="dashboard-view" style="display: none;">
-    <!-- Header Utama -->
-    <header class="app-header">
-      <div class="brand">
-        <div class="brand-icon"><i class="fa-solid fa-heart-pulse"></i></div>
-        <div class="brand-text">
-          <h1>IoT Health Monitor</h1>
-          <p>ESP32 + MAX30102 Medical Telemetry System</p>
-        </div>
-      </div>
-
-      <div class="header-status">
-        <!-- Status Koneksi MQTT -->
-        <div class="status-pill" id="mqtt-status-pill">
-          <span class="status-dot disconnected" id="mqtt-dot"></span>
-          <span>MQTT: <strong id="mqtt-text">Menghubungkan...</strong></span>
-        </div>
-
-        <!-- Status Perangkat ESP32 -->
-        <div class="status-pill" id="device-status-pill">
-          <span class="status-dot offline" id="device-dot"></span>
-          <span>ESP32: <strong id="device-text">Menunggu Data</strong></span>
-        </div>
-
-        <!-- Sakelar Simulator ESP32 -->
-        <div class="simulator-control">
-          <label class="switch-label">
-            <span class="label-text"><i class="fa-solid fa-microchip"></i> Simulator ESP32</span>
-            <label class="switch">
-              <input type="checkbox" id="simulator-toggle">
-              <span class="slider round"></span>
-            </label>
-          </label>
-        </div>
-
-        <!-- Profil Pengguna & Kontrol Sesi -->
-        <div class="user-profile-menu">
-          <div class="user-pill" id="user-profile-pill">
-            <i class="fa-solid fa-circle-user user-icon"></i>
-            <div class="user-text">
-              <span class="user-fullname" id="nav-user-name">User</span>
-              <span class="role-badge" id="nav-user-role">OPERATOR</span>
-            </div>
-          </div>
-
-          <!-- Tombol Kelola User (Khusus Admin) -->
-          <button class="btn btn-admin" id="btn-open-user-modal" style="display: none;" title="Kelola Pengguna">
-            <i class="fa-solid fa-users-gear"></i> Kelola User
-          </button>
-
-          <!-- Tombol Logout -->
-          <button class="btn btn-logout" id="btn-logout" title="Keluar dari sesi">
-            <i class="fa-solid fa-arrow-right-from-bracket"></i> Keluar
-          </button>
-        </div>
-      </div>
-    </header>
-
-    <!-- Kontrol Sesi & Pasien -->
-    <section class="session-section">
-      <div class="card session-card">
-        <div class="card-header">
-          <h2><i class="fa-solid fa-user-doctor"></i> Manajemen Sesi Pemeriksaan Pasien</h2>
-          <span class="badge" id="session-badge">TIDAK ADA SESI AKTIF</span>
-        </div>
-        <div class="card-body session-grid">
-          <div class="form-group">
-            <label for="patient-select"><i class="fa-solid fa-user"></i> Pilih Pasien:</label>
-            <select id="patient-select">
-              <option value="patient001">patient001 — Pasien Demo 001 (Lahir: 1998)</option>
-              <option value="patient002">patient002 — Pasien Demo 002 (Lahir: 2001)</option>
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label for="session-duration-select"><i class="fa-solid fa-stopwatch"></i> Durasi Pengambilan Data:</label>
-            <select id="session-duration-select">
-              <option value="15">15 Detik (Uji Cepat)</option>
-              <option value="30" selected>30 Detik (Standar Rekomendasi)</option>
-              <option value="60">60 Detik (Observasi Mendalam)</option>
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label for="device-id-input"><i class="fa-solid fa-tower-broadcast"></i> Target Device ID:</label>
-            <input type="text" id="device-id-input" value="device01" placeholder="device01">
-          </div>
-
-          <div class="session-actions">
-            <button id="btn-start-session" class="btn btn-primary btn-cta">
-              <i class="fa-solid fa-play"></i> Mulai Pengambilan Data (30s)
-            </button>
-            <button id="btn-stop-session" class="btn btn-danger" disabled>
-              <i class="fa-solid fa-stop"></i> Hentikan Lebih Awal
-            </button>
-          </div>
-        </div>
-
-        <!-- Detail Banner Sesi Aktif -->
-        <div class="session-info-banner" id="session-info-banner">
-          <div class="info-item">
-            <span class="info-label">ID Sesi Aktif:</span>
-            <code class="info-value" id="current-session-id">-</code>
-          </div>
-          <div class="info-item">
-            <span class="info-label">Pasien:</span>
-            <span class="info-value" id="current-patient-name">-</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">Sisa Waktu:</span>
-            <span class="info-value highlight countdown-text" id="session-countdown">Standby</span>
-          </div>
-          <div class="info-item status-detail-item">
-            <span class="info-label">Status ESP32:</span>
-            <span class="info-value highlight" id="esp32-detail-msg">Menunggu perintah mulai dari dashboard...</span>
-          </div>
-        </div>
-
-        <!-- Progress Bar Pengambilan Data 30 Detik -->
-        <div class="session-progress-container" id="session-progress-wrapper" style="display: none;">
-          <div class="session-progress-header">
-            <span><i class="fa-solid fa-satellite-dish fa-fade"></i> ESP32 sedang mengumpulkan sampel telemetri MAX30102...</span>
-            <span id="session-progress-percent">0%</span>
-          </div>
-          <div class="session-progress-track">
-            <div class="session-progress-fill" id="session-progress-fill" style="width: 0%;"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Grid Telemetri Utama -->
-    <main class="telemetry-grid">
-      <!-- Kartu Heart Rate (BPM) -->
-      <div class="card metric-card hr-card">
-        <div class="metric-header">
-          <div class="metric-title">
-            <i class="fa-solid fa-heart pulse-icon"></i>
-            <h3>Denyut Nadi (Heart Rate)</h3>
-          </div>
-          <span class="validity-badge" id="hr-valid-badge">Menunggu</span>
-        </div>
-        <div class="metric-body">
-          <div class="metric-value-container">
-            <span class="metric-number" id="hr-value">--</span>
-            <span class="metric-unit">BPM</span>
-          </div>
-          <div class="metric-status" id="hr-status-label">Standar Normal: 60 – 100 BPM</div>
-          <div class="metric-meter">
-            <div class="meter-bar hr-bar" id="hr-bar" style="width: 0%;"></div>
-          </div>
-          <div class="metric-footer">
-            <span>Min: <strong id="hr-min">--</strong></span>
-            <span>Rata-rata: <strong id="hr-avg">--</strong></span>
-            <span>Maks: <strong id="hr-max">--</strong></span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Kartu Saturasi Oksigen (SpO2) -->
-      <div class="card metric-card spo2-card">
-        <div class="metric-header">
-          <div class="metric-title">
-            <i class="fa-solid fa-lungs"></i>
-            <h3>Saturasi Oksigen (SpO2)</h3>
-          </div>
-          <span class="validity-badge" id="spo2-valid-badge">Menunggu</span>
-        </div>
-        <div class="metric-body">
-          <div class="metric-value-container">
-            <span class="metric-number" id="spo2-value">--</span>
-            <span class="metric-unit">%</span>
-          </div>
-          <div class="metric-status" id="spo2-status-label">Standar Normal: &ge; 95%</div>
-          <div class="metric-meter">
-            <div class="meter-bar spo2-bar" id="spo2-bar" style="width: 0%;"></div>
-          </div>
-          <div class="metric-footer">
-            <span>Min: <strong id="spo2-min">--</strong></span>
-            <span>Rata-rata: <strong id="spo2-avg">--</strong></span>
-            <span>Maks: <strong id="spo2-max">--</strong></span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Kartu Sensor MAX30102 & Diagnostik -->
-      <div class="card sensor-card">
-        <div class="metric-header">
-          <div class="metric-title">
-            <i class="fa-solid fa-hand-pointer"></i>
-            <h3>Status Sensor MAX30102</h3>
-          </div>
-          <span class="sensor-tag" id="finger-tag">JARI BELUM TERDETEKSI</span>
-        </div>
-        <div class="sensor-body">
-          <div class="sensor-icon-wrapper" id="finger-icon-wrapper">
-            <i class="fa-solid fa-hand-holding-medical" id="finger-icon"></i>
-          </div>
-          <div class="sensor-info-text">
-            <h4 id="finger-status-title">Silakan Letakkan Jari</h4>
-            <p id="finger-status-desc">Sensor optik MAX30102 membutuhkan kontak stabil pada sensor infra merah dan lampu merah untuk menghitung SpO2 dan denyut nadi.</p>
-          </div>
-          <div class="diagnostics-list">
-            <div class="diag-item">
-              <span>Topik MQTT Telemetri:</span>
-              <code>health/+/vitals</code>
-            </div>
-            <div class="diag-item">
-              <span>Paket Terakhir Diterima:</span>
-              <strong id="last-packet-time">-</strong>
-            </div>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <!-- Grafik Tren Real-Time -->
-    <section class="chart-section">
-      <div class="card chart-card">
-        <div class="card-header">
-          <h2><i class="fa-solid fa-chart-line"></i> Grafik Tren Real-Time (BPM & SpO2)</h2>
-          <div class="chart-controls">
-            <button class="btn btn-outline" id="btn-clear-chart"><i class="fa-solid fa-rotate-left"></i> Bersihkan Grafik</button>
-          </div>
-        </div>
-        <div class="card-body chart-wrapper">
-          <canvas id="vitalsChart"></canvas>
-        </div>
-      </div>
-    </section>
-
-    <!-- Tabel Riwayat Sesi & Pengukuran -->
-    <section class="history-section">
-      <div class="card history-card">
-        <div class="card-header">
-          <div class="history-tab-group">
-            <button class="tab-btn active" id="tab-btn-sessions">
-              <i class="fa-solid fa-square-poll-vertical"></i> Riwayat Rata-Rata Sesi
-            </button>
-            <button class="tab-btn" id="tab-btn-raw">
-              <i class="fa-solid fa-wave-square"></i> Telemetri Mentah Real-Time
-            </button>
-          </div>
-          <div class="table-actions">
-            <button class="btn btn-outline" id="btn-refresh-history"><i class="fa-solid fa-arrows-rotate"></i> Muat Ulang</button>
-            <button class="btn btn-outline" id="btn-export-csv"><i class="fa-solid fa-file-csv"></i> Unduh CSV</button>
-          </div>
-        </div>
-
-        <!-- Tabel 1: Riwayat Rata-Rata Sesi -->
-        <div class="card-body table-responsive" id="view-sessions-table">
-          <table class="data-table" id="sessions-table">
-            <thead>
-              <tr>
-                <th>Waktu Selesai</th>
-                <th>ID Sesi</th>
-                <th>Pasien</th>
-                <th>Durasi</th>
-                <th>Rata-Rata BPM</th>
-                <th>Rata-Rata SpO2</th>
-                <th>Sampel</th>
-                <th>Hasil / Evaluasi</th>
-              </tr>
-            </thead>
-            <tbody id="sessions-history-tbody">
-              <tr>
-                <td colspan="8" class="text-center text-muted">Belum ada riwayat sesi pengukuran yang tersimpan...</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <!-- Tabel 2: Telemetri Mentah Real-Time (Measurements) -->
-        <div class="card-body table-responsive" id="view-raw-table" style="display: none;">
-          <table class="data-table" id="history-table">
-            <thead>
-              <tr>
-                <th>Waktu</th>
-                <th>ID Sesi</th>
-                <th>ID Pasien</th>
-                <th>Heart Rate</th>
-                <th>SpO2</th>
-                <th>Sensor Jari</th>
-                <th>Validitas Data</th>
-              </tr>
-            </thead>
-            <tbody id="history-tbody">
-              <tr>
-                <td colspan="7" class="text-center text-muted">Menunggu rekaman pengukuran dari ESP32...</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Footer -->
-    <footer class="app-footer">
-      <p>HealthGuard IoT Dashboard &bull; ESP32 Firmware: <code>health_monitor.ino</code> &bull; MQTT: <code>health/device01/#</code> &bull; Database: MariaDB / MySQL</p>
-    </footer>
-  </div>
-
-  <!-- ==================== Modal Rangkuman Hasil Rata-Rata Sesi ==================== -->
-  <div class="modal-overlay" id="summary-modal" style="display: none;">
-    <div class="modal-box modal-summary-box">
+  <!-- ==================== Native Dialog: Session Summary ==================== -->
+  <dialog id="summary-modal" class="modal-dialog" aria-labelledby="summary-dialog-title">
+    <div class="modal-sheet">
       <div class="modal-header">
-        <div class="modal-title">
-          <div class="modal-icon-badge success-badge"><i class="fa-solid fa-clipboard-check"></i></div>
-          <div>
-            <h3>Rangkuman Pengambilan Data Selesai</h3>
-            <p id="summary-meta-text">Pemeriksaan tanda vital pasien selesai</p>
-          </div>
+        <div>
+          <h2 id="summary-dialog-title" class="modal-title">Rangkuman Sesi Pengukuran</h2>
+          <p id="summary-meta-text" class="panel-sub">Pemeriksaan berdurasi selesai</p>
         </div>
-        <button class="modal-btn-close" id="btn-close-summary-modal" title="Tutup">&times;</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-close-summary-modal" aria-label="Tutup dialog rangkuman">
+          Tutup [Esc]
+        </button>
       </div>
 
       <div class="modal-body">
-        <!-- Evaluasi Klinis -->
-        <div class="summary-diagnosis-card" id="summary-diagnosis-card">
-          <div class="diagnosis-icon"><i class="fa-solid fa-heart-pulse"></i></div>
-          <div class="diagnosis-info">
-            <span class="diagnosis-label">Hasil Evaluasi Otomatis:</span>
-            <h4 id="summary-diagnosis-title">Normal (Tanda Vital Stabil & Optimal)</h4>
-            <p id="summary-diagnosis-desc">Data denyut nadi dan saturasi oksigen berada dalam batas fisiologis normal.</p>
+        <div class="summary-callout">
+          <div class="callout-head">
+            <span class="status-dot dot-ok" id="summary-eval-marker" aria-hidden="true"></span>
+            <strong id="summary-diagnosis-title">Normal</strong>
           </div>
+          <p id="summary-diagnosis-desc" class="muted-note">Pembacaan berada dalam batas normal.</p>
         </div>
 
-        <!-- Metric Cards Rata-rata -->
-        <div class="summary-metrics-grid">
-          <!-- Card Rata-rata Heart Rate -->
-          <div class="summary-card avg-hr-card">
-            <div class="summary-card-header">
-              <i class="fa-solid fa-heart"></i>
-              <span>Rata-Rata Denyut Nadi</span>
-            </div>
-            <div class="summary-card-val">
-              <strong id="summary-avg-hr">--</strong>
-              <span class="unit">BPM</span>
-            </div>
-            <div class="summary-card-footer">
-              <span>Rentang: <strong id="summary-hr-range">-- BPM</strong></span>
-            </div>
+        <dl class="summary-kv tabular">
+          <div class="kv-item">
+            <dt>Rata-rata denyut nadi</dt>
+            <dd><strong id="summary-avg-hr">--</strong> BPM (<span id="summary-hr-range">--</span>)</dd>
           </div>
-
-          <!-- Card Rata-rata SpO2 -->
-          <div class="summary-card avg-spo2-card">
-            <div class="summary-card-header">
-              <i class="fa-solid fa-lungs"></i>
-              <span>Rata-Rata Saturasi Oksigen</span>
-            </div>
-            <div class="summary-card-val">
-              <strong id="summary-avg-spo2">--</strong>
-              <span class="unit">%</span>
-            </div>
-            <div class="summary-card-footer">
-              <span>Status: <strong id="summary-spo2-status">Optimal (&ge;95%)</strong></span>
-            </div>
+          <div class="kv-item">
+            <dt>Rata-rata saturasi oksigen</dt>
+            <dd><strong id="summary-avg-spo2">--</strong>% (<span id="summary-spo2-status">--</span>)</dd>
           </div>
-
-          <!-- Card Statistik Sesi -->
-          <div class="summary-card stat-detail-card">
-            <div class="summary-card-header">
-              <i class="fa-solid fa-chart-pie"></i>
-              <span>Informasi Sesi</span>
-            </div>
-            <div class="stat-rows">
-              <div class="stat-row">
-                <span>Durasi Pengukuran:</span>
-                <strong id="summary-duration">30 Detik</strong>
-              </div>
-              <div class="stat-row">
-                <span>Total Sampel Dihitung:</span>
-                <strong id="summary-samples">-- paket</strong>
-              </div>
-              <div class="stat-row">
-                <span>Status Perangkat:</span>
-                <span class="badge active" style="font-size:0.7rem;">Standby (Selesai)</span>
-              </div>
-            </div>
+          <div class="kv-item">
+            <dt>Durasi rekaman</dt>
+            <dd id="summary-duration">30 detik</dd>
           </div>
-        </div>
+          <div class="kv-item">
+            <dt>Total sampel valid</dt>
+            <dd id="summary-samples">0 paket</dd>
+          </div>
+          <div class="kv-item">
+            <dt>Status perangkat</dt>
+            <dd>Standby (dihentikan otomatis)</dd>
+          </div>
+        </dl>
+      </div>
 
-        <!-- Tombol Aksi -->
-        <div class="summary-actions">
-          <button class="btn btn-primary" id="btn-done-summary">
-            <i class="fa-solid fa-check"></i> Selesai & Tutup Ringkasan
-          </button>
-        </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="btn-done-summary">
+          Selesai
+        </button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- ==================== Modal Manajemen Pengguna (Khusus Admin) ==================== -->
-  <div class="modal-overlay" id="admin-user-modal" style="display: none;">
-    <div class="modal-box">
+  <!-- ==================== Native Dialog 2: Patient Identity Detail ==================== -->
+  <dialog id="patient-detail-modal" class="modal-dialog" aria-labelledby="patient-detail-title">
+    <div class="modal-sheet">
       <div class="modal-header">
-        <div class="modal-title">
-          <div class="modal-icon-badge"><i class="fa-solid fa-users-gear"></i></div>
-          <div>
-            <h3>Manajemen Pengguna (Database MySQL / MariaDB)</h3>
-            <p>Kelola akses dan buat akun pengguna baru untuk operator atau administrator</p>
-          </div>
+        <div>
+          <h2 id="patient-detail-title" class="modal-title">Data Diri Pasien</h2>
+          <p id="patient-detail-sub" class="panel-sub">-</p>
         </div>
-        <button class="modal-btn-close" id="btn-close-user-modal" title="Tutup">&times;</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-close-patient-detail" aria-label="Tutup detail pasien">
+          Tutup [Esc]
+        </button>
       </div>
 
       <div class="modal-body">
-        <!-- Form Buat Pengguna Baru -->
-        <div class="modal-section admin-form-section">
-          <div class="modal-section-header">
-            <h4><i class="fa-solid fa-user-plus"></i> Tambah Pengguna Baru</h4>
-          </div>
+        <dl class="summary-kv tabular" id="patient-detail-kv">
+          <div class="kv-item"><dt>NIK</dt><dd id="detail-nik">-</dd></div>
+          <div class="kv-item"><dt>Tempat, tanggal lahir</dt><dd id="detail-ttl">-</dd></div>
+          <div class="kv-item"><dt>Jenis kelamin</dt><dd id="detail-gender">-</dd></div>
+          <div class="kv-item"><dt>Golongan darah</dt><dd id="detail-blood">-</dd></div>
+          <div class="kv-item"><dt>Alamat</dt><dd id="detail-address">-</dd></div>
+          <div class="kv-item"><dt>Kelurahan / Kecamatan</dt><dd id="detail-village">-</dd></div>
+          <div class="kv-item"><dt>Kota / Provinsi</dt><dd id="detail-city">-</dd></div>
+          <div class="kv-item"><dt>Agama</dt><dd id="detail-religion">-</dd></div>
+          <div class="kv-item"><dt>Status perkawinan</dt><dd id="detail-marital">-</dd></div>
+          <div class="kv-item"><dt>Pekerjaan</dt><dd id="detail-occupation">-</dd></div>
+          <div class="kv-item"><dt>Nomor telepon</dt><dd id="detail-phone">-</dd></div>
+        </dl>
+      </div>
 
-          <div id="admin-user-alert" class="alert-box" style="display: none;"></div>
+      <div class="modal-footer modal-footer-actions">
+        <button type="button" class="btn btn-secondary" id="btn-detail-open-history">
+          Lihat riwayat pemeriksaan
+        </button>
+        <button type="button" class="btn btn-primary" id="btn-detail-edit-patient">
+          Edit data pasien
+        </button>
+      </div>
+    </div>
+  </dialog>
 
-          <form id="form-create-user" class="create-user-grid">
-            <div class="form-group">
-              <label for="new-username"><i class="fa-solid fa-at"></i> Username</label>
-              <input type="text" id="new-username" placeholder="misal: operator01" required autocomplete="off">
-              <small class="field-hint">3-30 karakter (huruf, angka, _)</small>
+  <!-- ==================== Native Dialog 3: Quick Add Patient (From Dropdown) ==================== -->
+  <dialog id="quick-patient-modal" class="modal-dialog modal-dialog-wide" aria-labelledby="quick-patient-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="quick-patient-title" class="modal-title">Tambah Pasien Baru</h2>
+          <p class="panel-sub">Pasien baru akan otomatis dipilih pada sesi pemantauan saat ini. Kolom * wajib diisi.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-close-quick-patient" aria-label="Tutup dialog tambah pasien">
+          Tutup [Esc]
+        </button>
+      </div>
+
+      <form id="form-quick-patient" class="quick-patient-form" novalidate>
+        <div class="modal-body modal-body-scroll">
+          <div id="quick-patient-alert" class="alert-box alert-error" role="alert" hidden></div>
+
+          <div class="quick-patient-grid">
+            <div class="field span-2">
+              <label for="quick-patient-name" class="field-label">Nama lengkap *</label>
+              <input type="text" id="quick-patient-name" class="field-input" placeholder="Sesuai KTP" required autocomplete="off">
             </div>
 
-            <div class="form-group">
-              <label for="new-fullname"><i class="fa-solid fa-id-card"></i> Nama Lengkap</label>
-              <input type="text" id="new-fullname" placeholder="misal: dr. Budi Santoso" required autocomplete="off">
+            <div class="field">
+              <label for="quick-patient-nik" class="field-label">NIK (16 digit)</label>
+              <input type="text" id="quick-patient-nik" class="field-input mono" inputmode="numeric" maxlength="20" placeholder="3201xxxxxxxxxxxx" autocomplete="off">
             </div>
 
-            <div class="form-group">
-              <label for="new-password"><i class="fa-solid fa-lock"></i> Kata Sandi</label>
-              <input type="password" id="new-password" placeholder="Minimal 6 karakter" required autocomplete="new-password">
+            <div class="field">
+              <label for="quick-patient-id" class="field-label">ID pasien (otomatis jika kosong)</label>
+              <input type="text" id="quick-patient-id" class="field-input mono" placeholder="misal: patient003" autocomplete="off">
             </div>
 
-            <div class="form-group">
-              <label for="new-role"><i class="fa-solid fa-user-shield"></i> Peran Akun</label>
-              <select id="new-role">
-                <option value="operator">Operator (Pemantau & Kontrol Sesi)</option>
-                <option value="admin">Administrator (Akses Penuh & Buat User)</option>
+            <div class="field">
+              <label for="quick-patient-birthdate" class="field-label">Tanggal lahir</label>
+              <input type="date" id="quick-patient-birthdate" class="field-input tabular">
+            </div>
+
+            <div class="field">
+              <label for="quick-patient-gender" class="field-label">Jenis kelamin</label>
+              <select id="quick-patient-gender" class="field-input">
+                <option value="">Pilih jenis kelamin</option>
+                <option value="Laki-laki">Laki-laki</option>
+                <option value="Perempuan">Perempuan</option>
               </select>
             </div>
 
-            <div class="form-group-full">
-              <button type="submit" class="btn btn-primary" id="btn-save-user">
-                <i class="fa-solid fa-user-check"></i> Simpan Pengguna ke Database
-              </button>
+            <div class="field">
+              <label for="quick-patient-blood" class="field-label">Golongan darah</label>
+              <select id="quick-patient-blood" class="field-input">
+                <option value="">Tidak diketahui</option>
+                <option value="A">A</option>
+                <option value="B">B</option>
+                <option value="AB">AB</option>
+                <option value="O">O</option>
+              </select>
             </div>
-          </form>
-        </div>
 
-        <!-- Tabel Daftar Pengguna -->
-        <div class="modal-section admin-table-section">
-          <div class="modal-section-header between">
-            <h4><i class="fa-solid fa-address-book"></i> Daftar Pengguna di Database</h4>
-            <button class="btn btn-sm btn-outline" id="btn-reload-users">
-              <i class="fa-solid fa-arrows-rotate"></i> Muat Ulang
-            </button>
+            <div class="field">
+              <label for="quick-patient-phone" class="field-label">Nomor telepon</label>
+              <input type="tel" id="quick-patient-phone" class="field-input mono" placeholder="08xxxxxxxxxx" autocomplete="off">
+            </div>
           </div>
 
-          <div class="table-responsive">
-            <table class="data-table" id="users-table">
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Username</th>
-                  <th>Nama Lengkap</th>
-                  <th>Peran</th>
-                  <th>Dibuat Pada</th>
-                  <th>Aksi</th>
-                </tr>
-              </thead>
-              <tbody id="users-tbody">
-                <tr>
-                  <td colspan="6" class="text-center text-muted">Memuat daftar pengguna...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <details class="modal-extra-details" id="quick-patient-extra">
+            <summary class="modal-extra-summary">Data KTP &amp; alamat tambahan (opsional)</summary>
+            <div class="quick-patient-grid modal-extra-body">
+              <div class="field">
+                <label for="quick-patient-birthplace" class="field-label">Tempat lahir</label>
+                <input type="text" id="quick-patient-birthplace" class="field-input" placeholder="misal: Bandung" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="quick-patient-occupation" class="field-label">Pekerjaan</label>
+                <input type="text" id="quick-patient-occupation" class="field-input" placeholder="misal: Karyawan Swasta" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="quick-patient-religion" class="field-label">Agama</label>
+                <select id="quick-patient-religion" class="field-input">
+                  <option value="">Pilih agama</option>
+                  <option value="Islam">Islam</option>
+                  <option value="Kristen">Kristen</option>
+                  <option value="Katolik">Katolik</option>
+                  <option value="Hindu">Hindu</option>
+                  <option value="Buddha">Buddha</option>
+                  <option value="Konghucu">Konghucu</option>
+                  <option value="Lainnya">Lainnya</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="quick-patient-marital" class="field-label">Status perkawinan</label>
+                <select id="quick-patient-marital" class="field-input">
+                  <option value="">Pilih status</option>
+                  <option value="Belum Kawin">Belum Kawin</option>
+                  <option value="Kawin">Kawin</option>
+                  <option value="Cerai Hidup">Cerai Hidup</option>
+                  <option value="Cerai Mati">Cerai Mati</option>
+                </select>
+              </div>
+
+              <div class="field span-2">
+                <label for="quick-patient-address" class="field-label">Alamat lengkap (Jalan / RT / RW)</label>
+                <textarea id="quick-patient-address" class="field-input field-textarea" rows="2" placeholder="Nama jalan, nomor rumah, RT/RW"></textarea>
+              </div>
+
+              <div class="field">
+                <label for="quick-patient-village" class="field-label">Kelurahan / Kecamatan</label>
+                <input type="text" id="quick-patient-village" class="field-input" placeholder="misal: Kel. Sukajadi, Kec. Sukajadi" autocomplete="off">
+              </div>
+
+              <div class="field">
+                <label for="quick-patient-city" class="field-label">Kota / Provinsi</label>
+                <input type="text" id="quick-patient-city" class="field-input" placeholder="misal: Kota Bandung, Jawa Barat" autocomplete="off">
+              </div>
+            </div>
+          </details>
         </div>
-      </div>
+
+        <div class="modal-footer modal-footer-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-quick-patient">
+            Batal
+          </button>
+          <button type="submit" class="btn btn-primary" id="btn-save-quick-patient">
+            Simpan &amp; pilih pasien
+          </button>
+        </div>
+      </form>
     </div>
-  </div>
+  </dialog>
 
-  <script src="app.js"></script>
+  <script src="app.js" defer></script>
 </body>
 </html>

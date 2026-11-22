@@ -36,6 +36,7 @@ for (const envPath of envCandidates) {
 
 const { WebSocketServer } = require('ws');
 const mqtt = require('mqtt');
+const { createCryptoManager } = require('./crypto/secureEnvelope');
 let mysql = null;
 try {
   mysql = require('mysql2/promise');
@@ -86,31 +87,29 @@ function verifyPassword(password, storedHash) {
   }
 }
 
-// Session Token Store In-Memory
-const authTokens = new Map();
+// Inisialisasi Modul Kriptografi Hibrida (Ascon-AEAD128 NIST SP 800-232 + EdDSA Ed25519 RFC 8032)
+const cryptoManager = createCryptoManager({
+  dataDir: path.join(__dirname, 'data'),
+  defaultDeviceId: DEFAULT_DEVICE_ID
+});
+
+// Daftar token yang dicabut saat logout (Ed25519 Signed Tokens)
+const revokedTokens = new Set();
 
 function createAuthToken(user) {
-  const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // Berlaku 24 jam
-  authTokens.set(token, {
+  return cryptoManager.createSignedAuthToken({
     userId: user.id,
     username: user.username,
     fullName: user.full_name,
     role: user.role,
     expiresAt
   });
-  return token;
 }
 
 function verifyToken(token) {
-  if (!token) return null;
-  const session = authTokens.get(token);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    authTokens.delete(token);
-    return null;
-  }
-  return session;
+  if (!token || revokedTokens.has(token)) return null;
+  return cryptoManager.verifySignedAuthToken(token);
 }
 
 function authMiddleware(req, res, next) {
@@ -182,11 +181,45 @@ async function ensureTables() {
     await dbPool.query(`
       CREATE TABLE IF NOT EXISTS patients (
         patient_id VARCHAR(64) PRIMARY KEY,
+        nik VARCHAR(32) NULL,
         display_name VARCHAR(128) NOT NULL,
-        birth_year INT,
+        birth_place VARCHAR(64) NULL,
+        birth_date VARCHAR(32) NULL,
+        birth_year INT NULL,
+        gender VARCHAR(24) NULL,
+        blood_type VARCHAR(16) NULL,
+        address TEXT NULL,
+        village_district VARCHAR(128) NULL,
+        city_province VARCHAR(128) NULL,
+        religion VARCHAR(32) NULL,
+        marital_status VARCHAR(32) NULL,
+        occupation VARCHAR(64) NULL,
+        phone VARCHAR(32) NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    const patientCols = [
+      ['nik', 'VARCHAR(32) NULL'],
+      ['birth_place', 'VARCHAR(64) NULL'],
+      ['birth_date', 'VARCHAR(32) NULL'],
+      ['gender', 'VARCHAR(24) NULL'],
+      ['blood_type', 'VARCHAR(16) NULL'],
+      ['address', 'TEXT NULL'],
+      ['village_district', 'VARCHAR(128) NULL'],
+      ['city_province', 'VARCHAR(128) NULL'],
+      ['religion', 'VARCHAR(32) NULL'],
+      ['marital_status', 'VARCHAR(32) NULL'],
+      ['occupation', 'VARCHAR(64) NULL'],
+      ['phone', 'VARCHAR(32) NULL']
+    ];
+    for (const [col, def] of patientCols) {
+      try {
+        await dbPool.query(`ALTER TABLE patients ADD COLUMN IF NOT EXISTS ${col} ${def};`);
+      } catch (e) {
+        // Abaikan jika kolom sudah ada
+      }
+    }
 
     await dbPool.query(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -200,6 +233,8 @@ async function ensureTables() {
         max_heart_rate INT NULL,
         total_samples INT NOT NULL DEFAULT 0,
         diagnosis VARCHAR(128) NULL,
+        crypto_algorithm VARCHAR(64) NULL,
+        signature_ed25519 VARCHAR(128) NULL,
         status ENUM('authorized','completed','cancelled','expired') NOT NULL,
         started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         ended_at TIMESTAMP NULL,
@@ -207,7 +242,7 @@ async function ensureTables() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
 
-    // Migrasi kolom ringkasan jika tabel sessions sudah ada sebelumnya
+    // Migrasi kolom ringkasan & kriptografi jika tabel sessions sudah ada sebelumnya
     const sessionCols = [
       ['duration_seconds', 'INT NOT NULL DEFAULT 30'],
       ['avg_heart_rate', 'INT NULL'],
@@ -215,7 +250,9 @@ async function ensureTables() {
       ['min_heart_rate', 'INT NULL'],
       ['max_heart_rate', 'INT NULL'],
       ['total_samples', 'INT NOT NULL DEFAULT 0'],
-      ['diagnosis', 'VARCHAR(128) NULL']
+      ['diagnosis', 'VARCHAR(128) NULL'],
+      ['crypto_algorithm', 'VARCHAR(64) NULL'],
+      ['signature_ed25519', 'VARCHAR(128) NULL']
     ];
     for (const [col, def] of sessionCols) {
       try {
@@ -236,10 +273,24 @@ async function ensureTables() {
         finger_detected TINYINT(1) NOT NULL DEFAULT 0,
         hr_valid TINYINT(1) NOT NULL DEFAULT 0,
         spo2_valid TINYINT(1) NOT NULL DEFAULT 0,
+        crypto_verified TINYINT(1) NOT NULL DEFAULT 0,
+        packet_seq BIGINT NULL,
         measured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    const measurementCols = [
+      ['crypto_verified', 'TINYINT(1) NOT NULL DEFAULT 0'],
+      ['packet_seq', 'BIGINT NULL']
+    ];
+    for (const [col, def] of measurementCols) {
+      try {
+        await dbPool.query(`ALTER TABLE measurements ADD COLUMN IF NOT EXISTS ${col} ${def};`);
+      } catch (e) {
+        // Abaikan jika sudah ada
+      }
+    }
 
     await dbPool.query(`
       CREATE TABLE IF NOT EXISTS users (
@@ -378,12 +429,29 @@ async function deleteUser(id) {
 async function syncPatientsFromDb() {
   if (!dbPool || !isDbConnected) return;
   try {
-    const [rows] = await dbPool.query('SELECT patient_id, display_name, birth_year, created_at FROM patients ORDER BY patient_id ASC');
+    const [rows] = await dbPool.query(
+      `SELECT patient_id, nik, display_name, birth_place, birth_date, birth_year,
+              gender, blood_type, address, village_district, city_province,
+              religion, marital_status, occupation, phone, created_at
+       FROM patients ORDER BY patient_id ASC`
+    );
     if (rows && rows.length > 0) {
       db.patients = rows.map(r => ({
         patient_id: r.patient_id,
+        nik: r.nik || null,
         display_name: r.display_name,
-        birth_year: r.birth_year,
+        birth_place: r.birth_place || null,
+        birth_date: r.birth_date || null,
+        birth_year: r.birth_year || null,
+        gender: r.gender || null,
+        blood_type: r.blood_type || null,
+        address: r.address || null,
+        village_district: r.village_district || null,
+        city_province: r.city_province || null,
+        religion: r.religion || null,
+        marital_status: r.marital_status || null,
+        occupation: r.occupation || null,
+        phone: r.phone || null,
         created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString()
       }));
       saveDb();
@@ -446,6 +514,8 @@ let activeSession = null; // { session_id, patient_id, device_id, duration_secon
 let activeSessionTimer = null;
 let simulatorInterval = null;
 let isSimulatorRunning = false;
+let simulatorDeviceId = DEFAULT_DEVICE_ID;
+let lastDeviceStatus = null;
 let mqttClient = null;
 let isMqttConnected = false;
 
@@ -516,23 +586,42 @@ function initMqtt() {
   });
 
   mqttClient.on('message', (topic, message) => {
-    try {
-      const payloadStr = message.toString();
-      const data = JSON.parse(payloadStr);
-
-      if (topic.endsWith('/vitals')) {
-        handleIncomingVitals(data);
-      } else if (topic.endsWith('/status')) {
-        handleIncomingStatus(data);
-      }
-    } catch (e) {
-      console.error('[!] Error mem-parsing payload MQTT:', e.message);
-    }
+    processIncomingMqttPayload(topic, message.toString(), { allowSimulatorKey: false });
   });
 }
 
-// Validasi & Simpan Telemetri Vitals (Wajib sesuai aturan validasi)
-function handleIncomingVitals(data) {
+// Proses & Verifikasi Kriptografi Paket MQTT Masuk (Ascon-AEAD128 + Ed25519)
+function processIncomingMqttPayload(topic, payloadStr, opts = {}) {
+  try {
+    const raw = typeof payloadStr === 'string' ? JSON.parse(payloadStr) : payloadStr;
+    let data = raw;
+    let cryptoMeta = { verified: false, algorithm: 'plaintext', seq: null };
+
+    if (cryptoManager.isSecureEnvelope(raw)) {
+      const unwrapped = cryptoManager.unwrapDeviceEnvelope(topic, raw, opts);
+      data = unwrapped.payload;
+      cryptoMeta = unwrapped.meta;
+    } else if (cryptoManager.enforceCrypto) {
+      console.warn(`[!] KEAMANAN: Paket plaintext pada topik '${topic}' DITOLAK (CRYPTO_ENFORCE=true).`);
+      return false;
+    } else {
+      console.warn(`[!] PERINGATAN: Paket plaintext diterima pada '${topic}' karena CRYPTO_ENFORCE=false.`);
+    }
+
+    if (topic.endsWith('/vitals')) {
+      handleIncomingVitals(data, cryptoMeta);
+    } else if (topic.endsWith('/status')) {
+      handleIncomingStatus(data, cryptoMeta);
+    }
+    return true;
+  } catch (e) {
+    console.error(`[!] Paket MQTT pada '${topic}' ditolak:`, e.message);
+    return false;
+  }
+}
+
+// Validasi & Simpan Telemetri Vitals (Wajib sesuai aturan validasi + verifikasi Ascon & Ed25519)
+function handleIncomingVitals(data, cryptoMeta = { verified: false, algorithm: 'plaintext', seq: null }) {
   // 1. Validasi struktur
   if (!data || !data.session_id || !data.device_id) {
     console.warn('[!] Paket vitals ditolak: session_id atau device_id kosong');
@@ -561,6 +650,9 @@ function handleIncomingVitals(data) {
     finger_detected: Boolean(data.finger_detected),
     hr_valid: hrValid,
     spo2_valid: spo2Valid,
+    crypto_verified: Boolean(cryptoMeta && cryptoMeta.verified),
+    crypto_algorithm: (cryptoMeta && cryptoMeta.algorithm) || 'plaintext',
+    packet_seq: (cryptoMeta && cryptoMeta.seq) || null,
     measured_at: new Date().toISOString()
   };
 
@@ -583,8 +675,8 @@ function handleIncomingVitals(data) {
 
     if (dbPool && isDbConnected) {
       dbPool.query(
-        `INSERT INTO measurements (session_id, patient_id, device_id, heart_rate_bpm, spo2_percent, finger_detected, hr_valid, spo2_valid, measured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO measurements (session_id, patient_id, device_id, heart_rate_bpm, spo2_percent, finger_detected, hr_valid, spo2_valid, crypto_verified, packet_seq, measured_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           measurement.session_id,
           measurement.patient_id,
@@ -594,6 +686,8 @@ function handleIncomingVitals(data) {
           measurement.finger_detected ? 1 : 0,
           measurement.hr_valid ? 1 : 0,
           measurement.spo2_valid ? 1 : 0,
+          measurement.crypto_verified ? 1 : 0,
+          measurement.packet_seq,
           new Date(measurement.measured_at)
         ]
       ).catch(err => {
@@ -607,9 +701,16 @@ function handleIncomingVitals(data) {
 }
 
 // Penanganan Status Perangkat ESP32
-function handleIncomingStatus(data) {
-  console.log(`[i] Status ESP32 [${data.device_id}]: ${data.status} - ${data.detail}`);
-  broadcast('status', data);
+function handleIncomingStatus(data, cryptoMeta = { verified: false, algorithm: 'plaintext', seq: null }) {
+  const verifiedTag = cryptoMeta && cryptoMeta.verified ? `[${cryptoMeta.algorithm} OK]` : '[PLAINTEXT]';
+  console.log(`[i] Status ESP32 [${data.device_id}] ${verifiedTag}: ${data.status} - ${data.detail}`);
+  const statusPayload = {
+    ...data,
+    crypto_verified: Boolean(cryptoMeta && cryptoMeta.verified),
+    crypto_algorithm: (cryptoMeta && cryptoMeta.algorithm) || 'plaintext'
+  };
+  lastDeviceStatus = statusPayload;
+  broadcast('status', statusPayload);
 
   // Jika ESP32 melaporkan durasi pengukuran telah selesai (completed), tuntaskan sesi & rata-rata
   if (data && data.status === 'completed' && activeSession && activeSession.device_id === data.device_id) {
@@ -617,30 +718,30 @@ function handleIncomingStatus(data) {
   }
 }
 
-// Kirim Otorisasi Sesi ke ESP32 via MQTT (health/device01/session)
+// Kirim Otorisasi Sesi ke ESP32 via MQTT (Terenkripsi Ascon-AEAD128 + Ditandatangani Ed25519)
 function publishSessionCommand(deviceId, status, sessionId, patientId, durationSeconds = 30) {
   const topic = `health/${deviceId}/session`;
-  let payload;
+  const commandObj = (status === 'authorized')
+    ? {
+        status: 'authorized',
+        session_id: sessionId,
+        patient_id: patientId,
+        duration_seconds: durationSeconds
+      }
+    : { status: 'stop' };
 
-  if (status === 'authorized') {
-    payload = JSON.stringify({
-      status: 'authorized',
-      session_id: sessionId,
-      patient_id: patientId,
-      duration_seconds: durationSeconds
-    });
-  } else {
-    payload = JSON.stringify({ status: 'stop' });
-  }
+  const secureEnvelope = cryptoManager.wrapServerCommand(topic, deviceId, commandObj);
+  const payload = JSON.stringify(secureEnvelope);
 
   if (mqttClient && isMqttConnected) {
     mqttClient.publish(topic, payload, { qos: 1 }, (err) => {
-      if (err) console.error('[!] Gagal mempublikasikan sesi ke MQTT:', err);
-      else console.log(`[+] Pesan sesi '${status}' (Durasi: ${durationSeconds}s) terkirim ke topik: ${topic}`);
+      if (err) console.error('[!] Gagal mempublikasikan sesi terenkripsi ke MQTT:', err);
+      else console.log(`[+] Perintah sesi '${status}' terenkripsi Ascon-AEAD128 + Ed25519 (seq=${secureEnvelope.seq}, durasi=${durationSeconds}s) terkirim ke: ${topic}`);
     });
   } else {
-    console.log(`[i] [Simulator/Lokal] Pesan sesi '${status}' diproses secara internal.`);
+    console.log(`[i] [Simulator/Lokal] Perintah sesi '${status}' dibungkus Ascon-AEAD128 + Ed25519 (seq=${secureEnvelope.seq}).`);
   }
+  return secureEnvelope;
 }
 
 // Finalisasi Sesi: Hitung Rata-rata BPM & SpO2 dan Simpan ke Database
@@ -691,6 +792,25 @@ async function finalizeSession(sessionId, reason = 'completed') {
   session.total_samples = Math.max(validHrs.length, validSpo2.length);
   session.diagnosis = diagnosis;
 
+  // Tanda tangan digital Ed25519 atas ringkasan klinis sesi (non-repudiation & tamper-evidence)
+  const summaryPayloadForSig = {
+    session_id: session.session_id,
+    patient_id: session.patient_id,
+    device_id: session.device_id,
+    duration_seconds: session.duration_seconds || 30,
+    started_at: session.started_at,
+    ended_at: endedAt,
+    avg_heart_rate: avgHr,
+    avg_spo2: avgSpo2,
+    min_heart_rate: minHr,
+    max_heart_rate: maxHr,
+    total_samples: session.total_samples,
+    diagnosis: diagnosis,
+    status: reason
+  };
+  const signatureEd25519 = cryptoManager.signSessionSummary(summaryPayloadForSig);
+  const cryptoAlgorithm = cryptoManager.PROTOCOL_SUITE;
+
   // Update di memori lokal JSON
   const dbSessionIdx = (db.sessions || []).findIndex(s => s.session_id === session.session_id);
   if (dbSessionIdx !== -1) {
@@ -704,12 +824,14 @@ async function finalizeSession(sessionId, reason = 'completed') {
       min_heart_rate: minHr,
       max_heart_rate: maxHr,
       total_samples: session.total_samples,
-      diagnosis: diagnosis
+      diagnosis: diagnosis,
+      crypto_algorithm: cryptoAlgorithm,
+      signature_ed25519: signatureEd25519
     };
   }
   saveDb();
 
-  // Simpan ringkasan rata-rata ke MySQL
+  // Simpan ringkasan rata-rata & tanda tangan Ed25519 ke MySQL
   if (dbPool && isDbConnected) {
     try {
       await dbPool.query(
@@ -722,7 +844,9 @@ async function finalizeSession(sessionId, reason = 'completed') {
            min_heart_rate = ?, 
            max_heart_rate = ?, 
            total_samples = ?, 
-           diagnosis = ? 
+           diagnosis = ?,
+           crypto_algorithm = ?,
+           signature_ed25519 = ?
          WHERE session_id = ?`,
         [
           reason,
@@ -734,32 +858,24 @@ async function finalizeSession(sessionId, reason = 'completed') {
           maxHr,
           session.total_samples,
           diagnosis,
+          cryptoAlgorithm,
+          signatureEd25519,
           session.session_id
         ]
       );
-      console.log(`[+] Ringkasan sesi '${session.session_id}' tersimpan di MySQL: Avg BPM=${avgHr}, Avg SpO2=${avgSpo2}%, Sampel=${session.total_samples}`);
+      console.log(`[+] Ringkasan sesi '${session.session_id}' tersimpan & ditandatangani Ed25519 di MySQL: Avg BPM=${avgHr}, Avg SpO2=${avgSpo2}%, Sampel=${session.total_samples}`);
     } catch (err) {
       console.error('[!] Gagal mengupdate ringkasan sesi di MySQL:', err.message);
     }
   }
 
-  // Kirim perintah STOP ke ESP32 agar kembali ke mode standby
+  // Kirim perintah STOP terenkripsi ke ESP32 agar kembali ke mode standby
   publishSessionCommand(session.device_id, 'stop');
 
   const summary = {
-    session_id: session.session_id,
-    patient_id: session.patient_id,
-    device_id: session.device_id,
-    duration_seconds: session.duration_seconds || 30,
-    started_at: session.started_at,
-    ended_at: session.ended_at,
-    avg_heart_rate: avgHr,
-    avg_spo2: avgSpo2,
-    min_heart_rate: minHr,
-    max_heart_rate: maxHr,
-    total_samples: session.total_samples,
-    diagnosis: diagnosis,
-    status: reason
+    ...summaryPayloadForSig,
+    crypto_algorithm: cryptoAlgorithm,
+    signature_ed25519: signatureEd25519
   };
 
   // Broadcast hasil akhir rata-rata dan selesai sesi
@@ -767,21 +883,43 @@ async function finalizeSession(sessionId, reason = 'completed') {
   broadcast('session_update', null);
 
   activeSession = null;
+
+  if (isSimulatorRunning) {
+    emitSimulatorStatus(simulatorDeviceId || DEFAULT_DEVICE_ID, 'online', 'Session finished; simulator standby and ready');
+  }
   return summary;
 }
 
-// Simulator Hardware ESP32 + MAX30102 Bawaan
+function emitSimulatorStatus(deviceId, status, detail) {
+  const targetDevice = deviceId || DEFAULT_DEVICE_ID;
+  const statusTopic = `health/${targetDevice}/status`;
+  const payloadObj = {
+    device_id: targetDevice,
+    status,
+    detail
+  };
+  const envelope = cryptoManager.wrapSimulatorPacket(statusTopic, targetDevice, payloadObj);
+  const processed = processIncomingMqttPayload(statusTopic, envelope, { allowSimulatorKey: true });
+  if (!processed) {
+    handleIncomingStatus(payloadObj, { verified: false, algorithm: cryptoManager.PROTOCOL_SUITE, seq: null });
+  }
+}
+
+// Simulator Hardware ESP32 + MAX30102 Bawaan (Menggunakan Pipeline Ascon-AEAD128 + Ed25519 Penuh)
 function toggleSimulator(enable) {
   if (enable && !isSimulatorRunning) {
     isSimulatorRunning = true;
-    console.log('[+] Simulator ESP32 MAX30102 DIAKTIFKAN');
+    simulatorDeviceId = (activeSession && activeSession.device_id) || DEFAULT_DEVICE_ID;
+    console.log('[+] Simulator ESP32 MAX30102 DIAKTIFKAN (Mode Enkripsi Ascon-AEAD128 + Tanda Tangan Ed25519)');
 
-    // Kirim status awal online
-    broadcast('status', {
-      device_id: DEFAULT_DEVICE_ID,
-      status: activeSession ? 'ready_for_measurement' : 'online',
-      detail: activeSession ? 'Session active; place finger on MAX30102' : 'Device connected; waiting for session authorization'
-    });
+    // Kirim status awal online melewati pipeline amplop Ascon + Ed25519
+    emitSimulatorStatus(
+      simulatorDeviceId,
+      activeSession ? 'ready_for_measurement' : 'online',
+      activeSession
+        ? 'Session active (Ascon-AEAD128 + Ed25519); place finger on MAX30102'
+        : 'Device connected (Ascon-AEAD128 + Ed25519); waiting for session authorization'
+    );
 
     simulatorInterval = setInterval(() => {
       if (!activeSession) return;
@@ -789,9 +927,11 @@ function toggleSimulator(enable) {
       // Simulasi fluktuasi denyut nadi dan SpO2 realistis
       const hr = Math.floor(Math.random() * (82 - 72 + 1)) + 72;
       const spo2 = Math.floor(Math.random() * (99 - 96 + 1)) + 96;
+      const devId = activeSession.device_id || DEFAULT_DEVICE_ID;
+      const vitalsTopic = `health/${devId}/vitals`;
 
       const simPacket = {
-        device_id: activeSession.device_id || DEFAULT_DEVICE_ID,
+        device_id: devId,
         patient_id: activeSession.patient_id,
         session_id: activeSession.session_id,
         finger_detected: true,
@@ -802,13 +942,22 @@ function toggleSimulator(enable) {
         timestamp_ms: Date.now()
       };
 
-      handleIncomingVitals(simPacket);
+      // Enkripsi paket simulator dengan Ascon-AEAD128 & tanda tangani dengan Ed25519 lalu verifikasi di server
+      const securedEnvelope = cryptoManager.wrapSimulatorPacket(vitalsTopic, devId, simPacket);
+      processIncomingMqttPayload(vitalsTopic, securedEnvelope, { allowSimulatorKey: true });
     }, 1200);
   } else if (!enable && isSimulatorRunning) {
     isSimulatorRunning = false;
     clearInterval(simulatorInterval);
     simulatorInterval = null;
     console.log('[-] Simulator ESP32 DIMATIKAN');
+
+    // Kirim status offline agar indikator perangkat di dashboard diperbarui menjadi terputus
+    emitSimulatorStatus(
+      simulatorDeviceId || DEFAULT_DEVICE_ID,
+      'offline',
+      'Simulator ESP32 dimatikan'
+    );
   }
 
   broadcast('simulator_status', { enabled: isSimulatorRunning });
@@ -879,7 +1028,7 @@ app.post('/api/auth/logout', (req, res) => {
     : (req.query.token || req.headers['x-auth-token']);
 
   if (token) {
-    authTokens.delete(token);
+    revokedTokens.add(token);
   }
   res.json({ success: true, message: 'Berhasil logout' });
 });
@@ -970,17 +1119,328 @@ app.delete('/api/admin/users/:id', authMiddleware, adminOnlyMiddleware, async (r
 
 // ==================== C. Telemetri & Sesi Perangkat ====================
 
-// 7. Daftar Pasien (Sesuai schema.sql)
+// 7. Daftar Pasien beserta jumlah sesi & identitas lengkap
 app.get('/api/patients', async (req, res) => {
   if (dbPool && isDbConnected) {
     try {
-      const [rows] = await dbPool.query('SELECT patient_id, display_name, birth_year, created_at FROM patients ORDER BY patient_id ASC');
+      const [rows] = await dbPool.query(`
+        SELECT p.patient_id, p.nik, p.display_name, p.birth_place, p.birth_date, p.birth_year,
+               p.gender, p.blood_type, p.address, p.village_district, p.city_province,
+               p.religion, p.marital_status, p.occupation, p.phone, p.created_at,
+               COUNT(s.session_id) AS total_sessions,
+               MAX(COALESCE(s.ended_at, s.started_at)) AS last_session_at
+        FROM patients p
+        LEFT JOIN sessions s ON s.patient_id = p.patient_id
+        GROUP BY p.patient_id, p.nik, p.display_name, p.birth_place, p.birth_date, p.birth_year,
+                 p.gender, p.blood_type, p.address, p.village_district, p.city_province,
+                 p.religion, p.marital_status, p.occupation, p.phone, p.created_at
+        ORDER BY p.created_at DESC, p.patient_id ASC
+      `);
       return res.json({ success: true, patients: rows });
     } catch (err) {
       console.warn('[!] Gagal membaca data pasien dari MySQL, fallback ke lokal:', err.message);
     }
   }
-  res.json({ success: true, patients: db.patients });
+
+  const sessions = db.sessions || [];
+  const enriched = (db.patients || []).map(p => {
+    const pSessions = sessions.filter(s => s.patient_id === p.patient_id);
+    const last = pSessions.length > 0 ? pSessions[pSessions.length - 1] : null;
+    return {
+      ...p,
+      total_sessions: pSessions.length,
+      last_session_at: last ? (last.ended_at || last.started_at || null) : null
+    };
+  });
+  res.json({ success: true, patients: enriched });
+});
+
+// 7b. Tambah Pasien Baru (Data Diri Lengkap sesuai KTP)
+app.post('/api/patients', authMiddleware, async (req, res) => {
+  const {
+    patient_id,
+    nik,
+    display_name,
+    birth_place,
+    birth_date,
+    birth_year,
+    gender,
+    blood_type,
+    address,
+    village_district,
+    city_province,
+    religion,
+    marital_status,
+    occupation,
+    phone
+  } = req.body;
+
+  const cleanName = String(display_name || '').trim();
+  const cleanNik = String(nik || '').trim().replace(/\s+/g, '');
+  const cleanBirthPlace = String(birth_place || '').trim();
+  const cleanBirthDate = String(birth_date || '').trim();
+  const cleanGender = String(gender || '').trim();
+  const cleanBlood = String(blood_type || '').trim();
+  const cleanAddress = String(address || '').trim();
+  const cleanVillage = String(village_district || '').trim();
+  const cleanCity = String(city_province || '').trim();
+  const cleanReligion = String(religion || '').trim();
+  const cleanMarital = String(marital_status || '').trim();
+  const cleanOccupation = String(occupation || '').trim();
+  const cleanPhone = String(phone || '').trim();
+
+  if (!cleanName) {
+    return res.status(400).json({ success: false, error: 'Nama lengkap wajib diisi' });
+  }
+  if (cleanNik && !/^[0-9]{8,20}$/.test(cleanNik)) {
+    return res.status(400).json({ success: false, error: 'NIK harus berupa angka (minimal 8 digit, standar KTP 16 digit)' });
+  }
+
+  let cleanId = String(patient_id || '').trim().toLowerCase();
+  if (!cleanId) {
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 14) || 'pasien';
+    cleanId = `${slug}-${String(Date.now()).slice(-5)}`;
+  }
+  if (!/^[a-z0-9_-]{3,40}$/.test(cleanId)) {
+    return res.status(400).json({ success: false, error: 'ID pasien harus 3-40 karakter (huruf kecil, angka, - atau _)' });
+  }
+
+  let parsedYear = null;
+  if (cleanBirthDate && /^\d{4}-\d{2}-\d{2}$/.test(cleanBirthDate)) {
+    parsedYear = parseInt(cleanBirthDate.slice(0, 4), 10);
+  } else if (birth_year !== undefined && birth_year !== null && String(birth_year).trim() !== '') {
+    parsedYear = parseInt(birth_year, 10);
+  }
+  if (parsedYear !== null && (isNaN(parsedYear) || parsedYear < 1900 || parsedYear > new Date().getFullYear())) {
+    return res.status(400).json({ success: false, error: 'Tanggal atau tahun lahir tidak valid' });
+  }
+
+  if ((db.patients || []).some(p => p.patient_id.toLowerCase() === cleanId)) {
+    return res.status(400).json({ success: false, error: `ID pasien '${cleanId}' sudah terdaftar` });
+  }
+
+  const record = {
+    patient_id: cleanId,
+    nik: cleanNik || null,
+    display_name: cleanName,
+    birth_place: cleanBirthPlace || null,
+    birth_date: cleanBirthDate || null,
+    birth_year: parsedYear,
+    gender: cleanGender || null,
+    blood_type: cleanBlood || null,
+    address: cleanAddress || null,
+    village_district: cleanVillage || null,
+    city_province: cleanCity || null,
+    religion: cleanReligion || null,
+    marital_status: cleanMarital || null,
+    occupation: cleanOccupation || null,
+    phone: cleanPhone || null,
+    created_at: new Date().toISOString()
+  };
+
+  if (dbPool && isDbConnected) {
+    try {
+      await dbPool.query(
+        `INSERT INTO patients (
+           patient_id, nik, display_name, birth_place, birth_date, birth_year,
+           gender, blood_type, address, village_district, city_province,
+           religion, marital_status, occupation, phone
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.patient_id, record.nik, record.display_name, record.birth_place, record.birth_date, record.birth_year,
+          record.gender, record.blood_type, record.address, record.village_district, record.city_province,
+          record.religion, record.marital_status, record.occupation, record.phone
+        ]
+      );
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY') {
+        return res.status(400).json({ success: false, error: `ID pasien '${cleanId}' sudah terdaftar` });
+      }
+      console.error('[!] Gagal menyimpan pasien ke MySQL:', err.message);
+      return res.status(500).json({ success: false, error: 'Gagal menyimpan pasien ke database' });
+    }
+  }
+
+  db.patients = db.patients || [];
+  db.patients.push(record);
+  saveDb();
+
+  res.json({ success: true, message: 'Data pasien baru berhasil disimpan', patient: record });
+});
+
+// 7b2. Edit / Perbarui Data Diri Pasien (Data Diri Lengkap sesuai KTP)
+app.put('/api/patients/:patientId', authMiddleware, async (req, res) => {
+  const targetId = String(req.params.patientId || '').trim();
+  if (!targetId) {
+    return res.status(400).json({ success: false, error: 'ID pasien wajib diisi' });
+  }
+
+  const {
+    nik,
+    display_name,
+    birth_place,
+    birth_date,
+    birth_year,
+    gender,
+    blood_type,
+    address,
+    village_district,
+    city_province,
+    religion,
+    marital_status,
+    occupation,
+    phone
+  } = req.body;
+
+  const cleanName = String(display_name || '').trim();
+  const cleanNik = String(nik || '').trim().replace(/\s+/g, '');
+  const cleanBirthPlace = String(birth_place || '').trim();
+  const cleanBirthDate = String(birth_date || '').trim();
+  const cleanGender = String(gender || '').trim();
+  const cleanBlood = String(blood_type || '').trim();
+  const cleanAddress = String(address || '').trim();
+  const cleanVillage = String(village_district || '').trim();
+  const cleanCity = String(city_province || '').trim();
+  const cleanReligion = String(religion || '').trim();
+  const cleanMarital = String(marital_status || '').trim();
+  const cleanOccupation = String(occupation || '').trim();
+  const cleanPhone = String(phone || '').trim();
+
+  if (!cleanName) {
+    return res.status(400).json({ success: false, error: 'Nama lengkap wajib diisi' });
+  }
+  if (cleanNik && !/^[0-9]{8,20}$/.test(cleanNik)) {
+    return res.status(400).json({ success: false, error: 'NIK harus berupa angka (minimal 8 digit, standar KTP 16 digit)' });
+  }
+
+  let parsedYear = null;
+  if (cleanBirthDate && /^\d{4}-\d{2}-\d{2}$/.test(cleanBirthDate)) {
+    parsedYear = parseInt(cleanBirthDate.slice(0, 4), 10);
+  } else if (birth_year !== undefined && birth_year !== null && String(birth_year).trim() !== '') {
+    parsedYear = parseInt(birth_year, 10);
+  }
+  if (parsedYear !== null && (isNaN(parsedYear) || parsedYear < 1900 || parsedYear > new Date().getFullYear())) {
+    return res.status(400).json({ success: false, error: 'Tanggal atau tahun lahir tidak valid' });
+  }
+
+  const updatedFields = {
+    nik: cleanNik || null,
+    display_name: cleanName,
+    birth_place: cleanBirthPlace || null,
+    birth_date: cleanBirthDate || null,
+    birth_year: parsedYear,
+    gender: cleanGender || null,
+    blood_type: cleanBlood || null,
+    address: cleanAddress || null,
+    village_district: cleanVillage || null,
+    city_province: cleanCity || null,
+    religion: cleanReligion || null,
+    marital_status: cleanMarital || null,
+    occupation: cleanOccupation || null,
+    phone: cleanPhone || null
+  };
+
+  let foundInDb = false;
+  let createdAt = new Date().toISOString();
+
+  if (dbPool && isDbConnected) {
+    try {
+      const [rows] = await dbPool.query(
+        'SELECT patient_id, created_at FROM patients WHERE patient_id = ? LIMIT 1',
+        [targetId]
+      );
+      if (rows && rows.length > 0) {
+        foundInDb = true;
+        if (rows[0].created_at) {
+          createdAt = new Date(rows[0].created_at).toISOString();
+        }
+        await dbPool.query(
+          `UPDATE patients SET
+             nik = ?, display_name = ?, birth_place = ?, birth_date = ?, birth_year = ?,
+             gender = ?, blood_type = ?, address = ?, village_district = ?, city_province = ?,
+             religion = ?, marital_status = ?, occupation = ?, phone = ?
+           WHERE patient_id = ?`,
+          [
+            updatedFields.nik, updatedFields.display_name, updatedFields.birth_place, updatedFields.birth_date, updatedFields.birth_year,
+            updatedFields.gender, updatedFields.blood_type, updatedFields.address, updatedFields.village_district, updatedFields.city_province,
+            updatedFields.religion, updatedFields.marital_status, updatedFields.occupation, updatedFields.phone,
+            targetId
+          ]
+        );
+      }
+    } catch (err) {
+      console.error('[!] Gagal memperbarui pasien di MySQL:', err.message);
+      return res.status(500).json({ success: false, error: 'Gagal memperbarui data pasien di database' });
+    }
+  }
+
+  db.patients = db.patients || [];
+  const idx = db.patients.findIndex(p => p.patient_id === targetId);
+  if (idx !== -1) {
+    createdAt = db.patients[idx].created_at || createdAt;
+    db.patients[idx] = {
+      ...db.patients[idx],
+      ...updatedFields,
+      patient_id: targetId,
+      created_at: createdAt
+    };
+    saveDb();
+    foundInDb = true;
+  } else if (foundInDb) {
+    db.patients.push({
+      patient_id: targetId,
+      ...updatedFields,
+      created_at: createdAt
+    });
+    saveDb();
+  }
+
+  if (!foundInDb) {
+    return res.status(404).json({ success: false, error: 'Pasien tidak ditemukan' });
+  }
+
+  const patient = {
+    patient_id: targetId,
+    ...updatedFields,
+    created_at: createdAt
+  };
+  res.json({ success: true, message: 'Data pasien berhasil diperbarui', patient });
+});
+
+// 7c. Hapus Pasien
+app.delete('/api/patients/:patientId', authMiddleware, async (req, res) => {
+  const targetId = String(req.params.patientId || '').trim();
+  if (!targetId) {
+    return res.status(400).json({ success: false, error: 'ID pasien wajib diisi' });
+  }
+  if (activeSession && activeSession.patient_id === targetId) {
+    return res.status(400).json({ success: false, error: 'Pasien sedang menjalani sesi pengukuran aktif' });
+  }
+
+  let deleted = false;
+  if (dbPool && isDbConnected) {
+    try {
+      const [result] = await dbPool.query('DELETE FROM patients WHERE patient_id = ?', [targetId]);
+      deleted = result.affectedRows > 0;
+    } catch (err) {
+      console.error('[!] Gagal menghapus pasien di MySQL:', err.message);
+      return res.status(500).json({ success: false, error: 'Gagal menghapus pasien dari database' });
+    }
+  }
+
+  const idx = (db.patients || []).findIndex(p => p.patient_id === targetId);
+  if (idx !== -1) {
+    db.patients.splice(idx, 1);
+    db.sessions = (db.sessions || []).filter(s => s.patient_id !== targetId);
+    db.measurements = (db.measurements || []).filter(m => m.patient_id !== targetId);
+    saveDb();
+    deleted = true;
+  }
+
+  if (!deleted) {
+    return res.status(404).json({ success: false, error: 'Pasien tidak ditemukan' });
+  }
+  res.json({ success: true, message: 'Pasien dan riwayat terkait berhasil dihapus' });
 });
 
 // 8. Status Sesi Aktif
@@ -1049,6 +1509,11 @@ app.post('/api/sessions/start', authMiddleware, async (req, res) => {
   // Kirim perintah MQTT ke ESP32 agar mulai mengambil data MAX30102
   publishSessionCommand(targetDevice, 'authorized', sessionId, patient.patient_id, duration);
 
+  if (isSimulatorRunning) {
+    simulatorDeviceId = targetDevice;
+    emitSimulatorStatus(targetDevice, 'ready_for_measurement', 'Session active (Ascon-AEAD128 + Ed25519); place finger on MAX30102');
+  }
+
   const sessionPayload = getPublicActiveSession();
 
   broadcast('session_update', sessionPayload);
@@ -1064,43 +1529,73 @@ app.post('/api/sessions/stop', authMiddleware, async (req, res) => {
   res.json({ success: true, message: 'Tidak ada sesi aktif yang berjalan' });
 });
 
-// 11. Riwayat Sesi & Rata-rata Pengukuran
+// 11. Riwayat Sesi & Rata-rata Pengukuran (mendukung filter per pasien via ?patient_id=)
 app.get('/api/sessions/history', async (req, res) => {
-  const limit = parseInt(req.query.limit, 10) || 20;
+  const limit = parseInt(req.query.limit, 10) || 50;
+  const patientId = req.query.patient_id ? String(req.query.patient_id).trim() : '';
 
   if (dbPool && isDbConnected) {
     try {
-      const [rows] = await dbPool.query(
-        `SELECT s.*, p.display_name 
-         FROM sessions s
-         LEFT JOIN patients p ON s.patient_id = p.patient_id
-         ORDER BY s.started_at DESC
-         LIMIT ?`,
-        [limit]
-      );
+      const sql = patientId
+        ? `SELECT s.*, p.display_name
+           FROM sessions s
+           LEFT JOIN patients p ON s.patient_id = p.patient_id
+           WHERE s.patient_id = ?
+           ORDER BY s.started_at DESC
+           LIMIT ?`
+        : `SELECT s.*, p.display_name
+           FROM sessions s
+           LEFT JOIN patients p ON s.patient_id = p.patient_id
+           ORDER BY s.started_at DESC
+           LIMIT ?`;
+      const params = patientId ? [patientId, limit] : [limit];
+      const [rows] = await dbPool.query(sql, params);
       return res.json({ success: true, count: rows.length, sessions: rows });
     } catch (err) {
       console.warn('[!] Gagal membaca riwayat sesi dari MySQL, fallback ke lokal:', err.message);
     }
   }
 
-  const list = [...(db.sessions || [])].reverse().slice(0, limit);
+  let list = [...(db.sessions || [])].reverse();
+  if (patientId) {
+    list = list.filter(s => s.patient_id === patientId);
+  }
+  list = list.slice(0, limit).map(s => {
+    const p = (db.patients || []).find(pt => pt.patient_id === s.patient_id);
+    return { ...s, display_name: p ? p.display_name : s.display_name };
+  });
   res.json({ success: true, count: list.length, sessions: list });
 });
 
-// 11. Riwayat Pengukuran
+// 11b. Riwayat Pengukuran Mentah (mendukung filter ?patient_id= dan ?session_id=)
 app.get('/api/measurements', async (req, res) => {
   const limit = parseInt(req.query.limit, 10) || 50;
+  const patientId = req.query.patient_id ? String(req.query.patient_id).trim() : '';
+  const sessionId = req.query.session_id ? String(req.query.session_id).trim() : '';
 
   if (dbPool && isDbConnected) {
     try {
+      const clauses = [];
+      const params = [];
+      if (patientId) {
+        clauses.push('patient_id = ?');
+        params.push(patientId);
+      }
+      if (sessionId) {
+        clauses.push('session_id = ?');
+        params.push(sessionId);
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      params.push(limit);
+
       const [rows] = await dbPool.query(
         `SELECT id, session_id, patient_id, device_id, heart_rate_bpm, spo2_percent,
-                finger_detected, hr_valid, spo2_valid, measured_at
+                finger_detected, hr_valid, spo2_valid, crypto_verified, packet_seq, measured_at
          FROM measurements
+         ${whereSql}
          ORDER BY id DESC
          LIMIT ?`,
-        [limit]
+        params
       );
       const measurements = rows.map(r => ({
         id: r.id,
@@ -1112,6 +1607,8 @@ app.get('/api/measurements', async (req, res) => {
         finger_detected: Boolean(r.finger_detected),
         hr_valid: Boolean(r.hr_valid),
         spo2_valid: Boolean(r.spo2_valid),
+        crypto_verified: Boolean(r.crypto_verified),
+        packet_seq: r.packet_seq ?? null,
         measured_at: r.measured_at ? new Date(r.measured_at).toISOString() : new Date().toISOString()
       }));
       return res.json({ success: true, count: measurements.length, measurements });
@@ -1120,7 +1617,10 @@ app.get('/api/measurements', async (req, res) => {
     }
   }
 
-  const list = db.measurements.slice(-limit).reverse();
+  let list = [...(db.measurements || [])].reverse();
+  if (patientId) list = list.filter(m => m.patient_id === patientId);
+  if (sessionId) list = list.filter(m => m.session_id === sessionId);
+  list = list.slice(0, limit);
   res.json({ success: true, count: list.length, measurements: list });
 });
 
@@ -1131,6 +1631,62 @@ app.post('/api/simulator/toggle', authMiddleware, (req, res) => {
   res.json({ success: true, simulator_enabled: isSimulatorRunning });
 });
 
+// ==================== D. Keamanan Kriptografi (Ascon-AEAD128 & Ed25519) ====================
+
+// 13. Status & Statistik Kriptografi Aktif
+app.get('/api/crypto/status', authMiddleware, (req, res) => {
+  res.json({
+    success: true,
+    crypto: cryptoManager.getStatus()
+  });
+});
+
+// 14. Verifikasi Tanda Tangan Digital Ed25519 atas Ringkasan Sesi Tersimpan
+app.get('/api/sessions/:sessionId/verify', authMiddleware, async (req, res) => {
+  const sessionId = String(req.params.sessionId || '').trim();
+  if (!sessionId) {
+    return res.status(400).json({ success: false, error: 'session_id wajib diisi' });
+  }
+
+  let record = null;
+  if (dbPool && isDbConnected) {
+    try {
+      const [rows] = await dbPool.query('SELECT * FROM sessions WHERE session_id = ? LIMIT 1', [sessionId]);
+      if (rows && rows.length > 0) record = rows[0];
+    } catch (err) {
+      console.warn('[!] Gagal membaca sesi dari MySQL untuk verifikasi:', err.message);
+    }
+  }
+  if (!record) {
+    record = (db.sessions || []).find(s => s.session_id === sessionId) || null;
+  }
+
+  if (!record) {
+    return res.status(404).json({ success: false, error: `Sesi '${sessionId}' tidak ditemukan` });
+  }
+
+  if (!record.signature_ed25519) {
+    return res.json({
+      success: true,
+      session_id: sessionId,
+      signed: false,
+      valid: false,
+      reason: 'Sesi ini belum memiliki tanda tangan digital Ed25519'
+    });
+  }
+
+  const valid = cryptoManager.verifySessionSummary(record, record.signature_ed25519);
+  res.json({
+    success: true,
+    session_id: sessionId,
+    signed: true,
+    valid,
+    crypto_algorithm: record.crypto_algorithm || cryptoManager.PROTOCOL_SUITE,
+    server_public_key_hex: cryptoManager.serverKeys.publicKeyHex,
+    signature_ed25519: record.signature_ed25519
+  });
+});
+
 // WebSocket Connection Handler
 wss.on('connection', (ws) => {
   // Kirim status awal ke browser yang baru tersambung
@@ -1139,7 +1695,13 @@ wss.on('connection', (ws) => {
     data: {
       mqtt_connected: isMqttConnected,
       active_session: getPublicActiveSession(),
-      simulator_enabled: isSimulatorRunning
+      simulator_enabled: isSimulatorRunning,
+      device_status: lastDeviceStatus,
+      crypto: {
+        protocol_suite: cryptoManager.PROTOCOL_SUITE,
+        enforced: cryptoManager.enforceCrypto,
+        server_public_key_hex: cryptoManager.serverKeys.publicKeyHex
+      }
     }
   }));
 });
@@ -1149,6 +1711,8 @@ server.listen(PORT, async () => {
   console.log('================================================================');
   console.log(`[+] HealthGuard IoT Dashboard berjalan di http://localhost:${PORT}`);
   console.log(`[+] WebSocket Server aktif di ws://localhost:${PORT}/ws`);
+  console.log(`[+] Kriptografi Aktif: ${cryptoManager.PROTOCOL_SUITE} (Enforce=${cryptoManager.enforceCrypto})`);
+  console.log(`[+] Server Ed25519 Public Key: ${cryptoManager.serverKeys.publicKeyHex}`);
   console.log('================================================================');
   initMqtt();
   await initDatabase();

@@ -18,6 +18,7 @@ Perangkat dirancang dengan sistem **On-Demand Timed Session**: perangkat ESP32 b
 - [Fitur Utama](#-fitur-utama)
 - [Urutan Alur Kerja Sistem](#-urutan-alur-kerja-sistem)
 - [Arsitektur Sistem & Alur Data](#-arsitektur-sistem--alur-data)
+- [Keamanan Kriptografi (Ascon-AEAD128 & EdDSA Ed25519)](#-keamanan-kriptografi-ascon-aead128--eddsa-ed25519)
 - [Topik & Payload MQTT](#-topik--payload-mqtt)
 - [Struktur Direktori](#-struktur-direktori)
 - [Skema Basis Data](#-skema-basis-data)
@@ -106,6 +107,57 @@ flowchart LR
     NODE -- "7. Hitung Rata-Rata & Simpan" --> DB
     NODE -. "Fallback" .-> JSON
     NODE -- "8. Broadcast Real-Time & Ringkasan" --> WEB
+```
+
+---
+
+## 🔐 Keamanan Kriptografi (Ascon-AEAD128 & EdDSA Ed25519)
+
+Seluruh komunikasi MQTT antara **Backend Server** dan **ESP32**, tanda tangan ringkasan sesi klinis pada basis data, serta token autentikasi operator diamankan dengan skema kriptografi hibrida (**Encrypt-then-Sign**):
+
+1. **Ascon-AEAD128 (`NIST SP 800-232`) — Kerahasiaan & Integritas Ringan untuk IoT:**
+   - Menggunakan kunci simetris 128-bit (`ASCON_SHARED_KEY`), nonce acak 128-bit (`esp_fill_random` di ESP32 / `crypto.randomBytes` di Node.js), rate 128-bit, dan authentication tag 128-bit.
+   - Mengikat metadata protokol sebagai *Associated Data (AD)* (`HG-v1|{topic}|{device_id}|{seq}`) sehingga paket tidak dapat dipindahkan antar-topik maupun antar-perangkat.
+   - Implementasi mandiri tanpa dependensi tambahan tersedia pada [ascon.js](file:///home/handy/Documents/dashboard-iot/dashboard/crypto/ascon.js) dan [ascon_aead128.h](file:///home/handy/Documents/dashboard-iot/perangkat/firmware/ascon_aead128.h).
+2. **EdDSA / Ed25519 (`RFC 8032`) — Autentikasi Identitas & Non-Repudiation:**
+   - **Autentikasi Mutual MQTT:** Setiap amplop terenkripsi Ascon ditandatangani dengan private key Ed25519 pengirim atas transkrip `AD || nonce || ct || tag`. Penerima memverifikasi tanda tangan Ed25519 terlebih dahulu sebelum mendekripsi Ascon-AEAD128.
+   - **Anti-Replay Protection:** Memeriksa keunikan nonce dan kenaikan monotonik `seq` untuk menolak paket duplikat/replay.
+   - **Integritas Ringkasan Sesi Database:** Setiap sesi selesai ditandatangani Ed25519 oleh server (`signature_ed25519`) dan dapat diverifikasi ulang melalui `GET /api/sessions/:sessionId/verify`.
+   - **Token Sesi Operator:** Token Bearer login ditandatangani Ed25519 (terverifikasi asimetris dan mendukung pencabutan saat logout).
+   - Implementasi tersedia pada [eddsa.js](file:///home/handy/Documents/dashboard-iot/dashboard/crypto/eddsa.js) (Node.js native `crypto`) dan [ed25519_ref.h](file:///home/handy/Documents/dashboard-iot/perangkat/firmware/ed25519_ref.h) (header mandiri ESP32 tanpa library tambahan).
+
+### Membuat & Menyinkronkan Kunci Kriptografi
+
+Jalankan skrip pembuat kunci untuk menghasilkan konfigurasi `.env` (Backend) sekaligus array C++ untuk firmware ESP32:
+
+```bash
+cd dashboard
+npm run keygen
+```
+
+Salin blok `.env` ke file `.env` di root proyek, dan salin array `ASCON_SHARED_KEY`, `DEVICE_ED25519_SEED`, serta `SERVER_ED25519_PUBKEY` ke `perangkat/firmware/health_monitor.ino`.
+
+### Format Amplop MQTT Terenkripsi & Tertandatangani
+
+```json
+{
+  "v": 1,
+  "alg": "ASCON-AEAD128",
+  "sig_alg": "Ed25519",
+  "device_id": "device01",
+  "seq": 1,
+  "nonce": "<base64 16 byte>",
+  "ct": "<base64 ciphertext Ascon-AEAD128>",
+  "tag": "<base64 16 byte authentication tag>",
+  "sig": "<base64 64 byte tanda tangan Ed25519>"
+}
+```
+
+### Pengujian Otomatis Kriptografi & Interoperabilitas C++ ESP32
+
+```bash
+cd dashboard
+npm test
 ```
 
 ---
@@ -361,7 +413,9 @@ Unggah (*flash*) sketsa ke ESP32 melalui Arduino IDE dan buka *Serial Monitor* p
 | `POST` | `/api/sessions/stop` | Auth | Menghentikan sesi lebih awal dan langsung menghitung rata-rata data yang sudah masuk |
 | `GET` | `/api/sessions/history` | Publik/Auth | Mengambil riwayat hasil rata-rata setiap sesi pengukuran |
 | `GET` | `/api/measurements?limit=50` | Publik/Auth | Mengambil riwayat sampel pengukuran mentah terbaru |
-| `POST` | `/api/simulator/toggle` | Auth | Mengaktifkan atau mematikan simulator perangkat ESP32 |
+| `POST` | `/api/simulator/toggle` | Auth | Mengaktifkan atau mematikan simulator perangkat ESP32 (terenkripsi Ascon + Ed25519) |
+| `GET` | `/api/crypto/status` | Auth | Menampilkan status algoritma Ascon-AEAD128 & Ed25519, public key server, dan statistik paket terverifikasi/ditolak |
+| `GET` | `/api/sessions/:sessionId/verify` | Auth | Memverifikasi tanda tangan digital Ed25519 atas ringkasan sesi tersimpan di database |
 
 ---
 
