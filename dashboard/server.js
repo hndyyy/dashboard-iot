@@ -36,7 +36,8 @@ for (const envPath of envCandidates) {
 
 const { WebSocketServer } = require('ws');
 const mqtt = require('mqtt');
-const { createCryptoManager } = require('./crypto/secureEnvelope');
+const { createCryptoManager, buildAssociatedData } = require('./crypto/secureEnvelope');
+const ascon = require('./crypto/ascon');
 let mysql = null;
 try {
   mysql = require('mysql2/promise');
@@ -53,6 +54,53 @@ const MQTT_BROKER = process.env.MQTT_BROKER_URL || 'mqtt://localhost:1883';
 const MQTT_USER = process.env.MQTT_USER || '';
 const MQTT_PASS = process.env.MQTT_PASS || '';
 const DEFAULT_DEVICE_ID = process.env.DEFAULT_DEVICE_ID || 'device01';
+const CRYPTO_DEBUG_LOG = String(process.env.CRYPTO_DEBUG_LOG ?? 'true').toLowerCase() !== 'false';
+
+function logCryptoPacket(direction, { topic, envelope, plaintextObj, verified, error }) {
+  if (!CRYPTO_DEBUG_LOG) return;
+  const line = '----------------------------------------------------------------';
+  const dirLabel = direction === 'TX' ? 'TX (Server -> Device)' : 'RX (Device -> Server)';
+  const seq = envelope && envelope.seq !== undefined ? envelope.seq : '-';
+  const devId = (envelope && envelope.device_id) || (plaintextObj && plaintextObj.device_id) || '-';
+
+  console.log(line);
+  console.log(`[CRYPTO ${dirLabel}] Topic: ${topic} | Device: ${devId} | Seq: ${seq}`);
+
+  if (error) {
+    console.log(`  [STATUS] INVALID / DITOLAK : ${error}`);
+    console.log(line);
+    return;
+  }
+
+  const adStr = buildAssociatedData(topic, devId, seq).toString('utf8');
+  const tagHex = envelope && envelope.tag ? Buffer.from(envelope.tag, 'base64').toString('hex') : '-';
+  const plaintextStr = typeof plaintextObj === 'string' ? plaintextObj : JSON.stringify(plaintextObj);
+  const payloadHashHex = ascon.hash256(plaintextStr).toString('hex');
+
+  if (direction === 'TX') {
+    console.log(`  [1] Plaintext         : ${plaintextStr}`);
+    console.log(`  [C] Confidentiality   : Alg=${envelope.alg} | Nonce(b64)=${envelope.nonce}`);
+    console.log(`      Ciphertext (ct)   : ${envelope.ct}`);
+    console.log(`  [I] Integrity (Tag)   : AD="${adStr}"`);
+    console.log(`      Ascon Tag (b64)   : ${envelope.tag}`);
+    console.log(`      Ascon Tag (hex)   : ${tagHex}`);
+    console.log(`      Ascon-Hash256     : ${payloadHashHex}`);
+    console.log(`  [A] Authentication    : Alg=${envelope.sig_alg} | Status=SIGNED`);
+    console.log(`      Signature (sig)   : ${envelope.sig}`);
+  } else {
+    const statusText = verified ? 'VALID' : 'INVALID';
+    console.log(`  [A] Authentication    : Alg=${envelope.sig_alg} | Nonce(b64)=${envelope.nonce} | Status=${statusText}`);
+    console.log(`      Signature (sig)   : ${envelope.sig}`);
+    console.log(`  [I] Integrity (Tag)   : AD="${adStr}" | Status=${statusText}`);
+    console.log(`      Ascon Tag (b64)   : ${envelope.tag}`);
+    console.log(`      Ascon Tag (hex)   : ${tagHex}`);
+    console.log(`      Ascon-Hash256     : ${payloadHashHex}`);
+    console.log(`  [C] Confidentiality   : Alg=${envelope.alg} | Decrypt=${statusText}`);
+    console.log(`      Ciphertext (ct)   : ${envelope.ct}`);
+    console.log(`      Plaintext (Hasil) : ${plaintextStr}`);
+  }
+  console.log(line);
+}
 
 // Konfigurasi Database MySQL / MariaDB
 const DB_HOST = process.env.DB_HOST || '';
@@ -601,8 +649,16 @@ function processIncomingMqttPayload(topic, payloadStr, opts = {}) {
       const unwrapped = cryptoManager.unwrapDeviceEnvelope(topic, raw, opts);
       data = unwrapped.payload;
       cryptoMeta = unwrapped.meta;
+      logCryptoPacket('RX', {
+        topic,
+        envelope: raw,
+        plaintextObj: data,
+        verified: cryptoMeta.verified
+      });
     } else if (cryptoManager.enforceCrypto) {
-      console.warn(`[!] KEAMANAN: Paket plaintext pada topik '${topic}' DITOLAK (CRYPTO_ENFORCE=true).`);
+      const errMsg = `Paket plaintext pada topik '${topic}' DITOLAK (CRYPTO_ENFORCE=true)`;
+      console.warn(`[!] KEAMANAN: ${errMsg}.`);
+      logCryptoPacket('RX', { topic, envelope: raw, error: errMsg });
       return false;
     } else {
       console.warn(`[!] PERINGATAN: Paket plaintext diterima pada '${topic}' karena CRYPTO_ENFORCE=false.`);
@@ -616,6 +672,7 @@ function processIncomingMqttPayload(topic, payloadStr, opts = {}) {
     return true;
   } catch (e) {
     console.error(`[!] Paket MQTT pada '${topic}' ditolak:`, e.message);
+    logCryptoPacket('RX', { topic, error: e.message });
     return false;
   }
 }
@@ -732,6 +789,12 @@ function publishSessionCommand(deviceId, status, sessionId, patientId, durationS
 
   const secureEnvelope = cryptoManager.wrapServerCommand(topic, deviceId, commandObj);
   const payload = JSON.stringify(secureEnvelope);
+  logCryptoPacket('TX', {
+    topic,
+    envelope: secureEnvelope,
+    plaintextObj: commandObj,
+    verified: true
+  });
 
   if (mqttClient && isMqttConnected) {
     mqttClient.publish(topic, payload, { qos: 1 }, (err) => {
@@ -989,6 +1052,10 @@ app.post('/api/auth/login', async (req, res) => {
 
     const token = createAuthToken(user);
     console.log(`[+] User '${user.username}' (${user.role}) berhasil login.`);
+    if (CRYPTO_DEBUG_LOG) {
+      console.log(`[AUTH] Ed25519 Auth Token diterbitkan | User: ${user.username} (${user.role}) | Status: VALID`);
+      console.log(`       Token: ${token}`);
+    }
 
     return res.json({
       success: true,
@@ -1009,6 +1076,9 @@ app.post('/api/auth/login', async (req, res) => {
 
 // 2. Cek Profil & Sesi Aktif Pengguna Saat Ini
 app.get('/api/auth/me', authMiddleware, (req, res) => {
+  if (CRYPTO_DEBUG_LOG) {
+    console.log(`[AUTH] Verifikasi Ed25519 Auth Token -> User: '${req.user.username}' (${req.user.role}) | Alg: ${req.user.alg || 'Ed25519'} | Status: VALID`);
+  }
   res.json({
     success: true,
     user: {
@@ -1676,6 +1746,10 @@ app.get('/api/sessions/:sessionId/verify', authMiddleware, async (req, res) => {
   }
 
   const valid = cryptoManager.verifySessionSummary(record, record.signature_ed25519);
+  if (CRYPTO_DEBUG_LOG) {
+    console.log(`[AUDIT] Verifikasi Sesi '${sessionId}' | Alg: ${record.crypto_algorithm || cryptoManager.PROTOCOL_SUITE} | Status: ${valid ? 'VALID' : 'INVALID'}`);
+    console.log(`        Signature (Ed25519): ${record.signature_ed25519}`);
+  }
   res.json({
     success: true,
     session_id: sessionId,
@@ -1711,7 +1785,7 @@ server.listen(PORT, async () => {
   console.log('================================================================');
   console.log(`[+] HealthGuard IoT Dashboard berjalan di http://localhost:${PORT}`);
   console.log(`[+] WebSocket Server aktif di ws://localhost:${PORT}/ws`);
-  console.log(`[+] Kriptografi Aktif: ${cryptoManager.PROTOCOL_SUITE} (Enforce=${cryptoManager.enforceCrypto})`);
+  console.log(`[+] Kriptografi Aktif: ${cryptoManager.PROTOCOL_SUITE} (Enforce=${cryptoManager.enforceCrypto}, DebugLog=${CRYPTO_DEBUG_LOG})`);
   console.log(`[+] Server Ed25519 Public Key: ${cryptoManager.serverKeys.publicKeyHex}`);
   console.log('================================================================');
   initMqtt();

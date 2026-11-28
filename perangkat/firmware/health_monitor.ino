@@ -25,6 +25,8 @@
 #include <Wire.h>
 #include <math.h>
 #include <esp_system.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include "MAX30105.h"
 #include "crypto_envelope.h"
 
@@ -34,6 +36,11 @@ SET_LOOP_TASK_STACK_SIZE(24576);
 // 1 = Hitung SpO2 asli dari rasio AC/DC LED Red & IR (kurva kalibrasi Maxim)
 // 0 = Gunakan nilai fallback 98% jika modul breakout tidak memiliki LED Red yang baik
 #define USE_REAL_SPO2 1
+
+// 1 = Cetak log detail Plaintext, Ciphertext (C), Tag Integritas (I), dan Signature Ed25519 (A)
+//     ke Serial Monitor untuk kebutuhan demo / audit kriptografi
+// 0 = Mode ringkas (tanpa detail amplop kriptografi)
+#define CRYPTO_DEBUG_LOG 1
 
 // ==================== Konfigurasi Wi-Fi & MQTT ====================
 const char* WIFI_SSID = "xiaomi";
@@ -83,6 +90,22 @@ uint32_t lastServerSeq = 0;
 
 #define I2C_SDA 21
 #define I2C_SCL 22
+
+// ==================== Konfigurasi OLED 0.96" (SSD1306 I2C 128x64) ====================
+// Sambungkan paralel ke bus I2C yang sama dengan MAX30102:
+//   VCC -> 3.3V | GND -> GND | SDA -> GPIO 21 | SCL -> GPIO 22
+// Alamat I2C berbeda (MAX30102 = 0x57, OLED SSD1306 = 0x3C / 0x3D) dan diamankan i2cMutex.
+#define OLED_WIDTH    128
+#define OLED_HEIGHT   64
+#define OLED_RESET    -1
+#define OLED_I2C_ADDR 0x3C
+
+Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, OLED_RESET);
+bool oledReady = false;
+SemaphoreHandle_t i2cMutex = NULL;
+unsigned long lastOledUpdateMs = 0;
+const unsigned long OLED_UPDATE_INTERVAL_MS = 500;
+bool showingFinalResult = false;
 
 MAX30105 sensor;
 WiFiClient wifiClient;
@@ -154,6 +177,26 @@ void printHexBytes(const char* label, const uint8_t* buf, size_t len) {
   Serial.println();
 }
 
+#if CRYPTO_DEBUG_LOG
+// Helper ringan (tanpa alokasi stack besar) untuk mencetak nilai string JSON dari amplop
+void printEnvelopeField(const char* label, const char* envelopeJson, const char* keyToken) {
+  Serial.print(label);
+  const char* pos = strstr(envelopeJson, keyToken);
+  if (!pos) {
+    Serial.println("-");
+    return;
+  }
+  pos += strlen(keyToken);
+  const char* end = strchr(pos, '"');
+  if (!end) {
+    Serial.println("-");
+    return;
+  }
+  Serial.write((const uint8_t*)pos, (size_t)(end - pos));
+  Serial.println();
+}
+#endif
+
 /**
  * Enkripsi payload JSON dengan Ascon-AEAD128 + tanda tangan Ed25519, lalu publish via MQTT.
  */
@@ -181,6 +224,21 @@ bool publishSecureJson(const String& topic, const char* plaintextJson) {
     Serial.println("[!] Gagal membungkus amplop Ascon-AEAD128 + Ed25519");
     return false;
   }
+
+#if CRYPTO_DEBUG_LOG
+  Serial.println("----------------------------------------------------------------");
+  Serial.printf("[CRYPTO TX ESP32 -> Broker] Topic: %s | Device: %s | Seq: %lu\n",
+                topic.c_str(), DEVICE_ID, (unsigned long)txSeqCounter);
+  Serial.printf("  [1] Plaintext         : %s\n", plaintextJson);
+  printEnvelopeField("  [C] Nonce (128-bit)   : ", envelopeBuf, "\"nonce\":\"");
+  printEnvelopeField("  [C] Ciphertext (ct)   : ", envelopeBuf, "\"ct\":\"");
+  Serial.printf("  [I] Associated Data   : HG-v1|%s|%s|%lu\n",
+                topic.c_str(), DEVICE_ID, (unsigned long)txSeqCounter);
+  printEnvelopeField("  [I] Integrity Tag     : ", envelopeBuf, "\"tag\":\"");
+  printEnvelopeField("  [A] Ed25519 Signature : ", envelopeBuf, "\"sig\":\"");
+  Serial.println("  [A] Auth Status       : SIGNED (Ascon-AEAD128 + Ed25519)");
+  Serial.println("----------------------------------------------------------------");
+#endif
 
   return mqtt.publish(topic.c_str(), envelopeBuf);
 }
@@ -230,6 +288,170 @@ void resetSessionAccumulator() {
   sessionSpo2Sum = 0;
   sessionHrSampleCount = 0;
   sessionSpo2SampleCount = 0;
+}
+
+// ==================== Tampilan OLED 0.96" SSD1306 (Thread-Safe I2C) ====================
+
+const char* getHealthStatusLabel(int avgBpm, int avgSpo2) {
+  if (avgBpm <= 0) return "Data Kurang";
+  if (avgSpo2 > 0 && avgSpo2 < 90) return "Hipoksia";
+  if (avgBpm > 100) return "Takikardia";
+  if (avgBpm < 60) return "Bradikardia";
+  if (avgSpo2 > 0 && avgSpo2 < 95) return "Observasi";
+  return "Normal";
+}
+
+void oledFlush() {
+  if (!oledReady) return;
+  if (i2cMutex != NULL) {
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      display.display();
+      xSemaphoreGive(i2cMutex);
+    }
+  } else {
+    display.display();
+  }
+}
+
+void oledDrawHeader(const char* title, const char* rightText) {
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 3);
+  display.print(title);
+  if (rightText != NULL && strlen(rightText) > 0) {
+    int16_t rx = OLED_WIDTH - (int16_t)(strlen(rightText) * 6);
+    if (rx < 0) rx = 0;
+    display.setCursor(rx, 3);
+    display.print(rightText);
+  }
+  display.drawFastHLine(0, 14, OLED_WIDTH, SSD1306_WHITE);
+}
+
+void oledShowMessage(const char* header, const char* line1, const char* line2) {
+  if (!oledReady) return;
+  display.clearDisplay();
+  oledDrawHeader(header, NULL);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 26);
+  display.println(line1);
+  if (line2 != NULL && strlen(line2) > 0) {
+    display.setCursor(0, 42);
+    display.println(line2);
+  }
+  oledFlush();
+}
+
+// Layar 1: Belum ada jari menempel -> "Tempelkan Jari"
+void oledShowPlaceFinger(int remainSec) {
+  if (!oledReady) return;
+  char secBuf[12];
+  snprintf(secBuf, sizeof(secBuf), "%ds", (remainSec > 0) ? remainSec : 0);
+
+  display.clearDisplay();
+  oledDrawHeader("SIAP UKUR", secBuf);
+
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(10, 22);
+  display.print("Tempelkan");
+  display.setCursor(40, 44);
+  display.print("Jari");
+  oledFlush();
+}
+
+// Layar 2: Jari sudah menempel -> Rata-rata BPM selama pengukuran
+void oledShowMeasuring(int runningAvgBpm, int spo2Percent, bool hrReady, int remainSec) {
+  if (!oledReady) return;
+  char secBuf[12];
+  snprintf(secBuf, sizeof(secBuf), "%ds", (remainSec > 0) ? remainSec : 0);
+
+  display.clearDisplay();
+  oledDrawHeader("RATA-RATA BPM", secBuf);
+
+  if (!hrReady || runningAvgBpm <= 0) {
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(8, 26);
+    display.print("Jari terdeteksi...");
+    display.setCursor(8, 42);
+    display.print("Menghitung BPM...");
+  } else {
+    char bpmBuf[12];
+    snprintf(bpmBuf, sizeof(bpmBuf), "%d", runningAvgBpm);
+    display.setTextSize(3);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(12, 22);
+    display.print(bpmBuf);
+
+    display.setTextSize(1);
+    display.setCursor(12 + (int16_t)strlen(bpmBuf) * 18 + 6, 36);
+    display.print("BPM");
+
+    display.setCursor(0, 54);
+    if (spo2Percent > 0) {
+      display.printf("SpO2: %d%% | Mengukur", spo2Percent);
+    } else {
+      display.print("SpO2: --% | Mengukur");
+    }
+  }
+  oledFlush();
+}
+
+// Layar 3: Selesai penghitungan -> Tampilkan BPM Akhir & Status
+void oledShowResult(int finalAvgBpm, int finalAvgSpo2, const char* statusLabel) {
+  if (!oledReady) return;
+  display.clearDisplay();
+  oledDrawHeader("HASIL PENGUKURAN", NULL);
+
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 20);
+  if (finalAvgBpm > 0) {
+    display.printf("BPM : %d", finalAvgBpm);
+  } else {
+    display.print("BPM : --");
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 41);
+  if (finalAvgSpo2 > 0) {
+    display.printf("SpO2  : %d%%", finalAvgSpo2);
+  } else {
+    display.print("SpO2  : --%");
+  }
+
+  display.setCursor(0, 53);
+  display.printf("Status: %s", statusLabel);
+  oledFlush();
+}
+
+void updateActiveSessionOled(bool forceNow) {
+  if (!oledReady || !measurementAuthorized) return;
+  unsigned long now = millis();
+  if (!forceNow && (now - lastOledUpdateMs < OLED_UPDATE_INTERVAL_MS)) return;
+  lastOledUpdateMs = now;
+
+  VitalsSnapshot snap;
+  portENTER_CRITICAL(&sensorMux);
+  snap = sharedVitals;
+  portEXIT_CRITICAL(&sensorMux);
+
+  unsigned long elapsed = now - sessionStartMs;
+  int remainSec = (elapsed < sessionDurationMs)
+    ? (int)((sessionDurationMs - elapsed + 999UL) / 1000UL)
+    : 0;
+
+  if (!snap.fingerDetected) {
+    oledShowPlaceFinger(remainSec);
+  } else {
+    int displayAvgBpm = (sessionHrSampleCount > 0)
+      ? (int)(sessionBpmSum / sessionHrSampleCount)
+      : (snap.hrValid ? snap.avgBpm : 0);
+    int displaySpo2 = snap.spo2Valid ? snap.spo2Percent : -1;
+    bool hrReady = (displayAvgBpm > 0);
+    oledShowMeasuring(displayAvgBpm, displaySpo2, hrReady, remainSec);
+  }
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -316,6 +538,21 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   }
   lastServerSeq = seq;
 
+#if CRYPTO_DEBUG_LOG
+  Serial.println("----------------------------------------------------------------");
+  Serial.printf("[CRYPTO RX Server -> ESP32] Topic: %s | Device: %s | Seq: %lu\n",
+                topicStr.c_str(), DEVICE_ID, (unsigned long)seq);
+  Serial.printf("  [A] Ed25519 Signature : %s\n", sigB64);
+  Serial.println("  [A] Auth Status       : VALID (Server Ed25519 + Anti-Replay OK)");
+  Serial.printf("  [I] Associated Data   : HG-v1|%s|%s|%lu\n",
+                topicStr.c_str(), DEVICE_ID, (unsigned long)seq);
+  Serial.printf("  [I] Integrity Tag     : %s -> VALID\n", tagB64);
+  Serial.printf("  [C] Nonce (128-bit)   : %s\n", nonceB64);
+  Serial.printf("  [C] Ciphertext (ct)   : %s\n", ctB64);
+  Serial.printf("  [C] Plaintext (Hasil) : %s\n", decryptedJson);
+  Serial.println("----------------------------------------------------------------");
+#endif
+
   // 4. Parse perintah JSON hasil dekripsi Ascon-AEAD128
   StaticJsonDocument<384> doc;
   if (deserializeJson(doc, decryptedJson)) {
@@ -340,17 +577,36 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     sessionStartMs = millis();
     lastPublishMs = 0;
     lastSerialLogMs = 0;
+    lastOledUpdateMs = 0;
     lastFingerState = false;
+    showingFinalResult = false;
     resetSessionAccumulator();
     setMeasurementState(true, true);
 
+    oledShowPlaceFinger(durationSec);
     publishStatus("ready_for_measurement", "Session verified (Ascon+Ed25519); place finger on MAX30102");
     Serial.printf("[+] Perintah terverifikasi Ed25519+Ascon! Sesi: %s | Pasien: %s | Durasi: %d detik\n",
                   activeSession.c_str(), activePatient.c_str(), durationSec);
   } else if (strcmp(status, "stop") == 0 || strcmp(status, "denied") == 0) {
+    bool wasAuthorized = measurementAuthorized;
+    int stopAvgBpm = (sessionHrSampleCount > 0) ? (int)(sessionBpmSum / sessionHrSampleCount) : 0;
+    int stopAvgSpo2 = (sessionSpo2SampleCount > 0) ? (int)(sessionSpo2Sum / sessionSpo2SampleCount) : 0;
+
     setMeasurementState(false, true);
     activeSession = "";
     activePatient = "";
+
+    if (wasAuthorized) {
+      if (stopAvgBpm > 0) {
+        oledShowResult(stopAvgBpm, stopAvgSpo2, getHealthStatusLabel(stopAvgBpm, stopAvgSpo2));
+        showingFinalResult = true;
+      } else {
+        oledShowMessage("HealthGuard IoT", "Sesi Dihentikan", "Menunggu sesi...");
+        showingFinalResult = false;
+      }
+    } else if (!showingFinalResult) {
+      oledShowMessage("HealthGuard IoT", "Mode Standby", "Menunggu sesi...");
+    }
 
     publishStatus("session_stopped", "No active measurement session; device standby");
     resetSessionAccumulator();
@@ -359,6 +615,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 }
 
 void connectWiFi() {
+  if (!showingFinalResult) {
+    oledShowMessage("HealthGuard IoT", "Menghubungkan", "Wi-Fi...");
+  }
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.print("Connecting Wi-Fi");
@@ -372,12 +631,18 @@ void connectWiFi() {
 
 void connectMQTT() {
   while (!mqtt.connected()) {
+    if (!showingFinalResult) {
+      oledShowMessage("HealthGuard IoT", "Menghubungkan", "MQTT Broker...");
+    }
     String clientId = String("health-") + DEVICE_ID + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
     if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
       mqtt.subscribe(sessionTopic().c_str());
       txSeqCounter = 0; // Reset ke 0 agar paket "online" memakai seq=1 (sinkronisasi boot di server)
       publishStatus("online", "Device connected (Ascon-AEAD128 + Ed25519 active); waiting for session");
       Serial.println("MQTT connected; menunggu sesi terenkripsi dari backend/operator.");
+      if (!showingFinalResult && !measurementAuthorized) {
+        oledShowMessage("HealthGuard IoT", "Mode Standby", "Menunggu sesi...");
+      }
     } else {
       Serial.printf("MQTT failed, state=%d; retry in 3s\n", mqtt.state());
       delay(3000);
@@ -819,7 +1084,10 @@ void sensorTask(void* pvParameters) {
     if (targetReset != handledResetNonce) {
       resetAllSensorFiltersLocal();
       if (sensorReady) {
-        sensor.clearFIFO();
+        if (i2cMutex == NULL || xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          sensor.clearFIFO();
+          if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
+        }
       }
       handledResetNonce = targetReset;
     }
@@ -829,8 +1097,11 @@ void sensorTask(void* pvParameters) {
       continue;
     }
 
-    // Kuras seluruh sampel baru dari FIFO MAX30102
-    sensor.check();
+    // Kuras seluruh sampel baru dari FIFO MAX30102 (dilindungi i2cMutex agar aman berbagi bus dengan OLED)
+    if (i2cMutex == NULL || xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      sensor.check();
+      if (i2cMutex != NULL) xSemaphoreGive(i2cMutex);
+    }
     unsigned long nowMs = millis();
     while (sensor.available()) {
       uint8_t rem = sensor.available();
@@ -876,12 +1147,14 @@ void syncFingerStatusAndLog() {
       lastFingerState = false;
       Serial.println("Tempelkan jari pada sensor...");
       publishStatus("finger_not_detected", "Place finger over sensor");
+      updateActiveSessionOled(true);
     }
   } else {
     if (!lastFingerState) {
       lastFingerState = true;
       Serial.println("Jari terdeteksi. Menyetabilkan pembacaan data...");
       publishStatus("measuring", "Finger detected; stabilizing vitals reading");
+      updateActiveSessionOled(true);
     }
 
     if (millis() - lastSerialLogMs >= 1000) {
@@ -943,6 +1216,21 @@ void publishVitals() {
 void setup() {
   Serial.begin(115200);
   Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(400000);
+  i2cMutex = xSemaphoreCreateMutex();
+
+  // Inisialisasi OLED 0.96" SSD1306 (coba 0x3C, fallback 0x3D; periphBegin=false agar memakai Wire yg sudah di-init)
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR, true, false)) {
+    oledReady = true;
+    Serial.println("[+] OLED SSD1306 0.96\" terdeteksi (0x3C)");
+  } else if (display.begin(SSD1306_SWITCHCAPVCC, 0x3D, true, false)) {
+    oledReady = true;
+    Serial.println("[+] OLED SSD1306 0.96\" terdeteksi (0x3D)");
+  } else {
+    oledReady = false;
+    Serial.println("[!] OLED SSD1306 tidak terdeteksi; lanjut tanpa layar OLED.");
+  }
+  oledShowMessage("HealthGuard IoT", "Inisialisasi", "Sistem...");
 
   // Turunkan keypair Ed25519 perangkat dari 32-byte seed
   ed25519_keypair_from_seed(deviceEdPublicKey, deviceEdSecretKey, DEVICE_ED25519_SEED);
@@ -998,22 +1286,30 @@ void loop() {
   if (measurementAuthorized) {
     if (millis() - sessionStartMs >= sessionDurationMs) {
       setMeasurementState(false, true);
+      int finalAvgBpm = (sessionHrSampleCount > 0) ? (int)(sessionBpmSum / sessionHrSampleCount) : 0;
+      int finalAvgSpo2 = (sessionSpo2SampleCount > 0) ? (int)(sessionSpo2Sum / sessionSpo2SampleCount) : 0;
+      const char* statusLabel = getHealthStatusLabel(finalAvgBpm, finalAvgSpo2);
+
       if (sessionHrSampleCount > 0 || sessionSpo2SampleCount > 0) {
-        int finalAvgBpm = (sessionHrSampleCount > 0) ? (int)(sessionBpmSum / sessionHrSampleCount) : 0;
-        int finalAvgSpo2 = (sessionSpo2SampleCount > 0) ? (int)(sessionSpo2Sum / sessionSpo2SampleCount) : 0;
         unsigned int totalSamples = (sessionHrSampleCount > sessionSpo2SampleCount)
           ? sessionHrSampleCount
           : sessionSpo2SampleCount;
-        Serial.printf("Durasi selesai! Rata-rata selama sesi (%u sampel): BPM = %d | SpO2 = %d%%\n",
-                      totalSamples, finalAvgBpm, finalAvgSpo2);
+        Serial.printf("Durasi selesai! Rata-rata selama sesi (%u sampel): BPM = %d | SpO2 = %d%% | Status = %s\n",
+                      totalSamples, finalAvgBpm, finalAvgSpo2, statusLabel);
       } else {
         Serial.println("Durasi pengukuran selesai (belum ada sampel valid). Sensor kembali ke mode standby.");
       }
+
+      // Tampilkan hasil akhir BPM & Status di layar OLED (bertahan hingga sesi baru dimulai)
+      oledShowResult(finalAvgBpm, finalAvgSpo2, statusLabel);
+      showingFinalResult = true;
+
       publishStatus("completed", "Timed measurement finished; standby mode");
       resetSessionAccumulator();
     } else {
       syncFingerStatusAndLog();
       publishVitals();
+      updateActiveSessionOled(false);
     }
   }
 
