@@ -28,6 +28,7 @@
 #include <PubSubClient.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <errno.h>
 #include <math.h>
 #include "crypto_envelope.h"
 
@@ -164,34 +165,80 @@ void tryConnectNetwork() {
 #else
   Serial.printf("[i] Menghubungkan Wi-Fi '%s' untuk uji latency MQTT...\n", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Cegah packet drop pada hotspot HP Xiaomi/Android
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long tStart = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - tStart) < 10000) {
+  while (WiFi.status() != WL_CONNECTED && (millis() - tStart) < 15000) {
     delay(250);
     Serial.print(".");
   }
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[!] Wi-Fi tidak tersambung (timeout 10s). Lanjut benchmark offline tanpa latency MQTT.");
+    Serial.println("[!] Wi-Fi tidak tersambung (timeout 15s). Lanjut benchmark offline tanpa latency MQTT.");
     mqttReady = false;
     return;
   }
   Serial.print("[+] Wi-Fi IP: ");
-  Serial.println(WiFi.localIP());
+  Serial.print(WiFi.localIP());
+  Serial.print(" | Gateway: ");
+  Serial.print(WiFi.gatewayIP());
+  Serial.print(" | RSSI: ");
+  Serial.printf("%d dBm\n", WiFi.RSSI());
 
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  // Beri jeda 2 detik agar routing/NAT hotspot stabil sebelum koneksi TCP
+  Serial.println("[i] Menunggu jaringan stabil (2 detik)...");
+  delay(2000);
+
+  // Parse IP eksplisit agar melewati DNS lookup & uji koneksi TCP mentah terlebih dahulu
+  IPAddress mqttIp;
+  bool isIp = mqttIp.fromString(MQTT_HOST);
+
+  bool tcpOk = false;
+  for (int tcpTry = 1; tcpTry <= 5; tcpTry++) {
+    Serial.printf("[i] Menguji TCP ke %s:%u (percobaan %d/5, timeout 10s)...\n", MQTT_HOST, MQTT_PORT, tcpTry);
+    WiFiClient probeClient;
+    tcpOk = isIp
+      ? probeClient.connect(mqttIp, MQTT_PORT, 10000)
+      : probeClient.connect(MQTT_HOST, MQTT_PORT, 10000);
+    if (tcpOk) {
+      probeClient.stop();
+      Serial.printf("[+] TCP ke %s:%u BERHASIL!\n", MQTT_HOST, MQTT_PORT);
+      break;
+    }
+    Serial.printf("[!] TCP %d/5 gagal (errno=%d). Coba lagi dalam 3 detik...\n", tcpTry, errno);
+    delay(3000);
+  }
+  if (!tcpOk) {
+    Serial.printf("[!] TCP ke %s:%u tetap GAGAL setelah 5 percobaan. Cek internet hotspot '%s'.\n",
+                  MQTT_HOST, MQTT_PORT, WIFI_SSID);
+    mqttReady = false;
+    return;
+  }
+
+  if (isIp) {
+    mqtt.setServer(mqttIp, MQTT_PORT);
+  } else {
+    mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  }
   mqtt.setCallback(benchMqttCallback);
   mqtt.setBufferSize(2048);
+  mqtt.setKeepAlive(60); // Naikkan dari default 15s -> 60s agar tidak timeout saat S3/S4 Ed25519
+  mqtt.setSocketTimeout(10);
 
   String cid = String("bench-") + DEVICE_ID + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-  if (mqtt.connect(cid.c_str(), MQTT_USER, MQTT_PASS)) {
-    mqtt.subscribe(BENCH_ACK_TOPIC);
-    mqttReady = true;
-    Serial.println("[+] MQTT Broker terhubung! Latency kirim & echo end-to-end aktif.");
-  } else {
-    Serial.printf("[!] Gagal konek MQTT (state=%d). Lanjut benchmark offline.\n", mqtt.state());
-    mqttReady = false;
+  for (int attempt = 1; attempt <= 5; attempt++) {
+    Serial.printf("[i] Menghubungkan MQTT (%d/5)...\n", attempt);
+    if (mqtt.connect(cid.c_str(), MQTT_USER, MQTT_PASS)) {
+      mqtt.subscribe(BENCH_ACK_TOPIC);
+      mqttReady = true;
+      Serial.println("[+] MQTT Broker terhubung! Latency kirim & echo end-to-end aktif.");
+      return;
+    }
+    Serial.printf("[!] Percobaan MQTT %d/5 gagal (state=%d). Coba lagi dalam 3 detik...\n", attempt, mqtt.state());
+    delay(3000);
   }
+  Serial.println("[!] Gagal konek MQTT setelah 5 percobaan. Lanjut benchmark offline.");
+  mqttReady = false;
 #endif
 }
 
@@ -366,6 +413,7 @@ static void runScenarioImpl(int modeIdx) {
     rxSum += rxDt; if (rxDt < rxMin) rxMin = rxDt; if (rxDt > rxMax) rxMax = rxDt;
 
     if (mqttReady) {
+      mqtt.loop();
       double sMs = 0.0, eMs = 0.0;
       bool gotAck = false;
       measureMqttLatency(CODES[modeIdx], seq, packetBuf, &sMs, &eMs, &gotAck);
